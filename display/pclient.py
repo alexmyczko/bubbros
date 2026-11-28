@@ -225,10 +225,17 @@ class Playfield:
         inbuf = self.process_inbuf(self.initialbuf)
         self.initialbuf = b""
         errors = 0
+        check_silence = getattr(self.s, 'check_silence', None)
         while 1:
             if self.dpy:
                 self.processkeys()
             iwtd, owtd, ewtd = select(self.iwtd, [], [], self.animdelay)
+            if check_silence is not None:
+                try:
+                    check_silence()
+                except error as e:
+                    print("Disconnected:", e)
+                    return
             self.animdelay = 0.5
             if self.udp_token:
                 self.udp_punch()

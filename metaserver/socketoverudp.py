@@ -1,5 +1,5 @@
 from time import time as now
-from pipelayer import PipeLayer, InvalidPacket
+from pipelayer import PipeLayer, InvalidPacket, max_old_packets
 from pipelayer import FLAG_RANGE_START, FLAG_RANGE_STOP
 import socket, struct
 from select import select
@@ -14,6 +14,7 @@ SOU_RESERVED_STOP = 0xF0    # SOU_RANGE_STOP to 0xEF: reserved for future
 SHUTDOWN_PACKET = bytes([SOU_SHUTDOWN]) + b'**'    #  < 4 characters
 
 CONGESTION_TIMEOUT = 20.0
+UDP_BUFFER = 1 << 20
 SILENCE_TIMEOUT = 20.0     # nothing at all received from the peer
 #CONSOLIDATE_DELAY  = 0.1
 
@@ -22,12 +23,19 @@ class SocketOverUdp(object):
     RECV_CAN_RETURN_EMPTY = True
     PACKETSIZE = 996
     MIXEDPACKETSIZE = 1080
+    RECV_BATCH = max_old_packets    # packets read at most by one recv()
 
     def __init__(self, udpsock, initialcrcs):
         self.udpsock = udpsock
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            try:
+                udpsock.setsockopt(socket.SOL_SOCKET, option, UDP_BUFFER)
+            except (socket.error, AttributeError):
+                pass
         self.pl = PipeLayer(initialcrcs)
         self.congested_since = None
         self.last_received = now()
+        self.pending_error = None
         #self.consolidate_sends = None
         #self.encode_delayed_until = now()
 
@@ -93,7 +101,12 @@ class SocketOverUdp(object):
 
     def check_silence(self):
         """Raise socket.error if nothing came from the peer for a while:
-        a peer that is gone sends nothing, so recv() is never called."""
+        a peer that is gone sends nothing, so recv() is never called.
+        Also raise an error that recv() kept for after its data: no more
+        packets may come to call recv() again."""
+        if self.pending_error is not None:
+            e, self.pending_error = self.pending_error, None
+            raise e
         if now() > self.last_received + SILENCE_TIMEOUT:
             raise socket.error("peer not responding, timing out")
 
@@ -112,10 +125,12 @@ class SocketOverUdp(object):
             self._encode()
 
     def recv(self, _ignoredbufsize=None):
-        # Wait for a packet, and meanwhile send what the PipeLayer must
-        # repeat: a lost packet is only sent again from here or from
-        # fileno().
-        while True:
+        if self.pending_error is not None:
+            e, self.pending_error = self.pending_error, None
+            raise e
+        # If no packet is there yet, wait for one, and meanwhile send what
+        # the PipeLayer must repeat.
+        while not select([self.udpsock], [], [], 0)[0]:
             delay = self.pl.settime(now())
             if delay == 0.0:
                 self._encode()
@@ -125,21 +140,26 @@ class SocketOverUdp(object):
                 raise socket.error("peer not responding, timing out")
             if delay is None or delay > silence:
                 delay = silence
-            iwtd, owtd, ewtd = select([self.udpsock], [], [], delay)
-            if iwtd:
+            select([self.udpsock], [], [], delay)
+        # Read all the packets that wait (up to a whole window): what is
+        # left unread fills the receive buffer.  An error after some data
+        # comes at the next call, after that data.
+        data = []
+        for i in range(self.RECV_BATCH):
+            try:
+                packet = self.udpsock.recv(65535)
+                self.last_received = now()
+                self.pl.settime(now())
+                data.append(self._decode(packet))
+                self._encode()
+            except socket.error as e:
+                if not any(data):
+                    raise
+                self.pending_error = e
                 break
-        #print 'recv:'
-        packet = self.udpsock.recv(65535)
-        self.last_received = now()
-        #print "                 in:", len(packet), hex(ord(packet[0]))
-        #print repr(packet)
-        self.pl.settime(now())
-        data = self._decode(packet)
-        #print 'which is really', repr(data)
-        self._encode()
-        #if data:
-        #    print "                              IN:", len(data)
-        return data
+            if not select([self.udpsock], [], [], 0)[0]:
+                break
+        return b''.join(data)
 
     def sendall(self, data):
         #print 'queuing', repr(data)

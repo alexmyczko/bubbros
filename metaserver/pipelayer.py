@@ -16,6 +16,8 @@ FLAG_CFRM = 0xE3
 FLAG_RANGE_START  = 0xE0
 FLAG_RANGE_STOP   = 0xE4
 
+# The window: at most this many packets sent and not acknowledged yet,
+# and received at most this far ahead.
 max_old_packets = 200      # must be <= 256
 
 
@@ -54,19 +56,23 @@ class PipeLayer(object):
     def settime(self, curtime):
         self.cur_time = curtime
         if self.out_queue:
-            if len(self.out_oldpackets) < max_old_packets:
+            if self.in_flight() < max_old_packets:
                 return 0   # more data to send now
         if self.out_nextrepeattime is not None:
             return max(0, self.out_nextrepeattime - curtime)
         else:
             return None
 
+    def in_flight(self):
+        # sent and not acknowledged; after a NAK, only what was sent again
+        return len(self.out_oldpackets) - self.out_resend
+
     def is_congested(self):
-        return len(self.out_oldpackets) >= max_old_packets
+        return self.in_flight() >= max_old_packets
 
     def encode(self, maxlength):
         #print ' '*self._dump_indent, '--- OUTQ', self.out_resend, self.out_queue
-        if len(self.out_oldpackets) >= max_old_packets:
+        if self.in_flight() >= max_old_packets:
             # congestion, stalling
             payload = 0
         else:
@@ -93,7 +99,8 @@ class PipeLayer(object):
             self.out_nextseqid = (seqid + 1) & 0xFFFF
             data = self.out_queue.pop()
             packetlength = len(data)
-            if self.out_resend > 0:
+            resending = self.out_resend > 0
+            if resending:
                 if packetlength > payload + 4:
                     raise ValueError("XXX need constant buffer size for now")
                 self.out_resend -= 1
@@ -121,6 +128,13 @@ class PipeLayer(object):
                 packetpayload += struct.pack("!I", self.out_crc & 0xffffffff)
                 self.out_oldpackets.appendleft(packetpayload)
                 #print ' '*self._dump_indent, '--- OLDPK', self.out_oldpackets
+            if flags == FLAG_REG and (
+                    self.in_flight() in (max_old_packets // 2, max_old_packets)
+                    or resending and not self.out_resend):
+                # ask for an ACK at half and at all of the window, so that
+                # the window moves before it is full, and after the last
+                # packet sent again
+                flags = FLAG_CFRM
         else:
             # a pure ACK packet, no payload
             if self.out_oldpackets and flags == FLAG_REG:
@@ -146,8 +160,10 @@ class PipeLayer(object):
             raise InvalidPacket
         in_diff  = (in_seqid  - self.in_nextseqid ) & 0xFFFF
         ack_diff = (self.out_nextseqid + self.out_resend - ack_seqid) & 0xFF
-        if in_diff >= max_old_packets:
-            return b''    # invalid, but can occur as a late repetition
+        if in_diff > max_old_packets:
+            # invalid, but can occur as a late repetition (the empty packet
+            # of a peer whose window is full has in_diff == max_old_packets)
+            return b''
         if ack_diff != len(self.out_oldpackets):
             # forget all acknowledged packets
             if ack_diff > len(self.out_oldpackets):
