@@ -82,6 +82,83 @@ class TestSocketOverUdp(unittest.TestCase):
         r.join(10.0)
         self.assertEqual(result, [b'welcome'])
 
+    def test_buffers(self):
+        # asked for; the system may give less
+        asked = []
+        class Sock:
+            def setsockopt(self, level, option, value):
+                asked.append((level, option, value))
+        SocketOverUdp(Sock(), (1, 2))
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            self.assertIn((socket.SOL_SOCKET, option,
+                           socketoverudp.UDP_BUFFER), asked)
+
+    def pair(self):
+        a, b = udp_pair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        return SocketOverUdp(a, (1, 2)), SocketOverUdp(b, (2, 1))
+
+    def test_recv_reads_all_that_waits(self):
+        client, server = self.pair()
+        data = os.urandom(5000)        # several packets
+        server.sendall(data)
+        server.flush()
+        time.sleep(0.1)
+        self.assertEqual(client.recv(), data)
+
+    def test_recv_of_a_waiting_packet_sends_one_packet(self):
+        # with much to send, reading a packet that is there sends one
+        # packet in return, not a whole window: the sender keeps its pace
+        client, server = self.pair()
+        server.sendall(os.urandom(50000))        # about 50 packets
+        client.sendall(b'key')
+        client.flush()
+        time.sleep(0.1)
+        self.assertEqual(server.recv(), b'key')
+        time.sleep(0.1)
+        received = 0
+        while select([client.udpsock], [], [], 0)[0]:
+            client.udpsock.recv(65535)
+            received += 1
+        self.assertEqual(received, 1)
+
+    def test_error_comes_after_the_data(self):
+        client, server = self.pair()
+        server.sendall(b'last words')
+        server.flush()
+        server.udpsock.send(socketoverudp.SHUTDOWN_PACKET)
+        time.sleep(0.1)
+        self.assertEqual(client.recv(), b'last words')
+        with self.assertRaises(socket.error):
+            client.recv()
+
+    def test_error_after_the_data_shows_in_check_silence(self):
+        # no more packets come, to call recv() again
+        client, server = self.pair()
+        server.sendall(b'last words')
+        server.flush()
+        server.udpsock.send(socketoverudp.SHUTDOWN_PACKET)
+        time.sleep(0.1)
+        self.assertEqual(client.recv(), b'last words')
+        with self.assertRaises(socket.error):
+            client.check_silence()
+        client.check_silence()          # raised once
+
+    def test_full_window_that_does_not_move(self):
+        # the peer acknowledges nothing: congestion, then timing out
+        client, server = self.pair()
+        saved = socketoverudp.CONGESTION_TIMEOUT
+        socketoverudp.CONGESTION_TIMEOUT = 0.1
+        self.addCleanup(setattr, socketoverudp, 'CONGESTION_TIMEOUT', saved)
+        server.pl.timeout = 0.02
+        server.sendall(os.urandom(250000))     # more than a window
+        deadline = time.time() + 2.0
+        with self.assertRaises(socket.error):
+            while time.time() < deadline:
+                server.flush()
+                time.sleep(0.01)
+
     def test_recv_gives_up_on_a_silent_peer(self):
         a, b = udp_pair()
         self.addCleanup(a.close)

@@ -507,8 +507,10 @@ class Client:
             try:
               self.udpsockcounter += self.sendframe(udpdata)
             except error as e:
-              print('ignored:', str(e), file=sys.stderr)
-              pass  # ignore UDP send errors (buffer full, etc.)
+              # a frame that cannot go now is dropped: the next one
+              # replaces it
+              print('frame for %s:%d dropped: %s'
+                    % (tuple(self.addr[:2]) + (e,)), file=sys.stderr)
       if self.has_music > 1 and NOW >= self.musicstreamer:
         self.musicstreamer += 0.99
         self.sendmusicdata()

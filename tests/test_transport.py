@@ -293,6 +293,46 @@ class Peers(unittest.TestCase):
         self.assertEqual(self.remote.recv(100), b'\xe2back')  # connected:
         # it only accepts what comes from the game port
 
+    def full(self, failures, code=errno.EAGAIN):
+        # the game port's socket, whose first sendto() calls fail
+        real = self.endpoint.sock
+        class Full:
+            left = failures
+            def sendto(self, data, addr):
+                if Full.left:
+                    Full.left -= 1
+                    raise OSError(code, os.strerror(code))
+                return real.sendto(data, addr)
+            def fileno(self):
+                return real.fileno()
+        self.endpoint.sock = Full()
+        self.addCleanup(setattr, self.endpoint, 'sock', real)
+
+    def test_stream_waits_when_full(self):
+        # a packet of the stream over UDP waits for room in the send buffer
+        self.full(3)
+        self.assertEqual(self.peer.send(b'\xe2stream'), 7)
+        self.remote.settimeout(1)
+        self.assertEqual(self.remote.recv(100), b'\xe2stream')
+
+    def test_frame_dropped_when_full(self):
+        # a frame does not wait: the next one replaces it
+        self.full(1)
+        self.assertEqual(self.peer.send(b'\x80frame'), 0)
+        self.remote.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            self.remote.recv(100)
+
+    def test_stream_dropped_on_an_error_report(self):
+        # an error that is not a full buffer: the stream sends it again
+        self.full(1, errno.ECONNREFUSED)
+        self.assertEqual(self.peer.send(b'\xe2stream'), 0)
+
+    def test_send_error(self):
+        self.full(1, errno.EBADF)
+        with self.assertRaises(OSError):
+            self.peer.send(b'\xe2closed')
+
     def test_close(self):
         self.peer.close()
         self.assertNotIn(self.remote.getsockname(), self.endpoint.peers)
