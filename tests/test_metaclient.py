@@ -364,6 +364,141 @@ class UdpConnectAttempt(unittest.TestCase):
         self.attempt(5.0)
 
 
+class UdpHandshake(unittest.TestCase):
+    """The stream over UDP's handshake between a server and a client,
+    when a packet of it is lost."""
+
+    def test_lost_packet_is_sent_again(self):
+        from socketoverudp import SOU_RANGE_START, SOU_RANGE_STOP
+        class LoseFirstStreamPacket:
+            # the server's socket: its first packet of the stream is lost
+            def __init__(self, sock):
+                self.sock = sock
+                self.lost = False
+            def send(self, data):
+                if (not self.lost and
+                        SOU_RANGE_START <= data[0] < SOU_RANGE_STOP):
+                    self.lost = True
+                    return len(data)
+                return self.sock.send(data)
+            def __getattr__(self, name):
+                return getattr(self.sock, name)
+        joined = []
+        server_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(server_sock.close)
+        server_sock.bind(('127.0.0.1', 0))
+        lossy = LoseFirstStreamPacket(server_sock)
+        class Endpoint:
+            def open_peer(self, addr):
+                server_sock.connect(addr)
+                return lossy
+        class Game:
+            def udp_endpoint(self):
+                return Endpoint()
+            def newclient_threadsafe(self, sock, addr):
+                joined.append(sock)
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        srv = metaclient.MetaClientSrv(a, Game())
+        cli = metaclient.MetaClientCli('127.0.0.1:1', None,
+                                       ('127.0.0.1', free_port()))
+        def routemsg(code, secret, port):
+            # the meta-server passes the client's request to the server
+            threading.Thread(target=srv.udp_accept, daemon=True,
+                             args=(('127.0.0.1', port), secret)).start()
+        cli.routemsg = routemsg
+        csock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(csock.close)
+        csock.bind(('127.0.0.1', 0))
+        metaclient.PORTS['*udpsock*'] = csock, csock.getsockname()
+        self.addCleanup(metaclient.PORTS.pop, '*udpsock*', None)
+        cli.attempt_udp_connect()
+        self.assertTrue(lossy.lost)
+        self.assertIsNotNone(cli.resultsocket)
+        deadline = time.time() + 6.0
+        while not joined and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(joined), 1)
+
+
+class AttemptOrder(unittest.TestCase):
+    """Joining through the meta-server: TCP first, the stream over UDP
+    only if no TCP way got through after a while."""
+
+    def run_client(self, tcp_works):
+        cli = metaclient.MetaClientCli('127.0.0.1:1', None,
+                                       ('127.0.0.1', free_port()))
+        started = {}
+        t0 = time.time()
+        def attempt(name, result=None):
+            def fn():
+                started[name] = time.time() - t0
+                if result is not None:
+                    time.sleep(0.1)
+                    cli.resultsocket = result
+            return fn
+        cli.try_direct_connect = attempt('direct',
+                                         'tcp' if tcp_works else None)
+        cli.try_indirect_connect = attempt('indirect')
+        cli.try_udp_connect = attempt('udp', None if tcp_works else 'udp')
+        # no meta-server connection: the client's port is set
+        metaclient.PORTS['CLIENT'] = free_port(socket.SOCK_DGRAM)
+        self.addCleanup(metaclient.PORTS.pop, 'CLIENT', None)
+        result = cli.run()
+        time.sleep(0.2)     # what would still start
+        return result, started
+
+    def test_tcp_first(self):
+        result, started = self.run_client(tcp_works=True)
+        self.assertEqual(result, 'tcp')
+        self.assertLess(started['direct'], 0.2)
+        self.assertNotIn('udp', started)
+
+    def test_stream_over_udp_when_tcp_fails(self):
+        result, started = self.run_client(tcp_works=False)
+        self.assertEqual(result, 'udp')
+        self.assertLess(started['direct'], 0.2)
+        self.assertAlmostEqual(started['indirect'],
+                               metaclient.INDIRECT_DELAY, delta=0.2)
+        self.assertAlmostEqual(started['udp'],
+                               metaclient.UDP_STREAM_DELAY, delta=0.2)
+
+
+class Found(unittest.TestCase):
+    """The first way that connects wins, the others are closed."""
+
+    def test_second_way_is_closed(self):
+        cli = metaclient.MetaClientCli('127.0.0.1:1', None,
+                                       ('127.0.0.1', 1))
+        first, second = socket.socketpair()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        cli.found(first)
+        cli.found(second)
+        self.assertIs(cli.resultsocket, first)
+        self.assertEqual(second.fileno(), -1)
+
+    def test_one_winner_among_threads(self):
+        cli = metaclient.MetaClientCli('127.0.0.1:1', None,
+                                       ('127.0.0.1', 1))
+        socks = [socket.socket() for i in range(20)]
+        for s in socks:
+            self.addCleanup(s.close)
+        start = threading.Event()
+        def find(s):
+            start.wait()
+            cli.found(s)
+        threads = [threading.Thread(target=find, args=(s,)) for s in socks]
+        for t in threads:
+            t.start()
+        start.set()
+        for t in threads:
+            t.join()
+        self.assertEqual([s for s in socks if s.fileno() != -1],
+                         [cli.resultsocket])
+
+
 class Introduction(unittest.TestCase):
     """The meta-server introduces a client to a server for a UDP
     connection: each side gets the other's address as seen from outside."""

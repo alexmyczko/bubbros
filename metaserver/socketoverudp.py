@@ -124,6 +124,23 @@ class SocketOverUdp(object):
             #self.encode_delayed_until = self.pl.cur_time
             self._encode()
 
+    def wait(self, timeout):
+        """Wait up to 'timeout' seconds for a packet to read, and meanwhile
+        send what the PipeLayer must repeat.  Return True if one came."""
+        deadline = now() + timeout
+        while True:
+            delay = self.pl.settime(now())
+            if delay == 0.0:
+                self._encode()
+                continue
+            left = deadline - now()
+            if left <= 0:
+                return False
+            if delay is None or delay > left:
+                delay = left
+            if select([self.udpsock], [], [], delay)[0]:
+                return True
+
     def recv(self, _ignoredbufsize=None):
         if self.pending_error is not None:
             e, self.pending_error = self.pending_error, None
