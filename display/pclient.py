@@ -286,6 +286,7 @@ class Playfield:
                             if not self.accepted_broadcast:
                                 self.transport.sendall_tcp(message(CMSG_UDP_PORT, MSG_BROADCAST_PORT))
                                 self.accepted_broadcast = 1
+                                print("frames: by UDP broadcast")
                                 #self.udpsock_low = None
                             udpdata = b''
                         iwtd, owtd, ewtd = select(self.iwtd, [], [], 0)
@@ -550,8 +551,10 @@ class Playfield:
             self.udpsock_low = None
             self.s.udp_over_udp_decoder = self.udp_over_udp_decoder
             self.start_udp_over_tcp()
+            print("frames: in the stream over UDP")
         elif self.pending_udp_data is not None:
             port = MSG_INLINE_FRAME
+            print("frames: in the TCP stream")
         else:
             peer = None
             if self.udp_token:
@@ -574,6 +577,7 @@ class Playfield:
                 self.transport.send_udp(b'.')
             self.iwtd.append(self.udpsock)
             self.initial_iwtd.append(self.udpsock)
+            print("frames: over UDP to port", port)
         # the server sends the frames to this port at our address
         outbound = []
         outbound.append(message(CMSG_UDP_PORT, port))

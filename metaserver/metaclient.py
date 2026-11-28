@@ -173,6 +173,8 @@ class MetaClientSrv(MessageSocket):
         print('disconnected from the meta-server', file=sys.stderr)
 
     def msg_wakeup(self, origin, *rest):
+        print('client %s is attempting to join through the meta-server'
+              % origin.decode('ascii'), file=sys.stderr)
         if self.lastwakeup is None or time.time()-self.lastwakeup > 4.0:
             def fastresponses(wakeup):
                 set_fast_thread_switching(True)
@@ -189,21 +191,25 @@ class MetaClientSrv(MessageSocket):
             host, _ = origin.decode('ascii').split(':')
             addr = host, port
             s = socket(AF_INET, SOCK_STREAM)
-            print('backconnecting to', addr, file=sys.stderr)
+            print('TCP backconnecting to %s:%d' % addr, file=sys.stderr)
             try:
                 s.settimeout(INDIRECT_WAIT)
                 s.connect(addr)
             except error as e:
-                print('backconnecting:', str(e), file=sys.stderr)
+                print('TCP backconnecting to %s:%d failed: %s' % (addr + (e,)),
+                      file=sys.stderr)
             else:
                 s.settimeout(None)
-                self.game.newclient_threadsafe(s, addr)
+                self.game.newclient_threadsafe(
+                    s, addr, 'TCP, back-connect (meta-server)')
         import _thread
         _thread.start_new_thread(connect, (origin, port))
 
     def msg_udp_conn(self, origin, secret, port, *rest):
         # older clients: they only wait for us (see msg_punch)
         host, _ = origin.decode('ascii').split(':')
+        print('client %s asks for a stream over UDP' % origin.decode('ascii'),
+              file=sys.stderr)
         import _thread
         _thread.start_new_thread(self.udp_accept, ((host, port), secret))
 
@@ -221,6 +227,8 @@ class MetaClientSrv(MessageSocket):
         # the meta-server introduced us to a client: both send to each
         # other, until each NAT lets in what comes from the other
         addr = host.decode('ascii'), port
+        print('client %s asks for a stream over UDP, introduced by the'
+              ' meta-server' % origin.decode('ascii'), file=sys.stderr)
         import _thread
         _thread.start_new_thread(self.udp_accept, (addr, secret))
 
@@ -233,7 +241,7 @@ class MetaClientSrv(MessageSocket):
         else:
             s = socket(AF_INET, SOCK_DGRAM)
             s.connect(addr)
-        print('udp connecting to', addr, file=sys.stderr)
+        print('stream over UDP: connecting to %s:%d' % addr, file=sys.stderr)
         mysecret = random.randrange(0, 65536)
         packet = b'B' + bytes([  secret & 0xFF,   secret >> 8,
                                mysecret & 0xFF, mysecret >> 8])
@@ -261,7 +269,7 @@ class MetaClientSrv(MessageSocket):
                     SOU_RANGE_START <= inbuf[0] < SOU_RANGE_STOP):
                     break
         else:
-            print('udp connecting: no answer, giving up', file=sys.stderr)
+            print('stream over UDP to %s:%d: no answer' % addr, file=sys.stderr)
             s.close()
             return
         sock = SocketOverUdp(s, (mysecret, secret))
@@ -271,14 +279,16 @@ class MetaClientSrv(MessageSocket):
         while len(data) < len(expected) + 2:
             #print 'waiting for more'
             if not sock.wait(5.0):
-                print('udp connecting: timed out', file=sys.stderr)
+                print('stream over UDP to %s:%d: the handshake timed out'
+                      % addr, file=sys.stderr)
                 sock.close()
                 return
             #print 'decoding more'
             data += sock.recv()
             #print 'now data is', repr(data)
         if data[:-2] != expected:
-            print('udp connecting: bad data', file=sys.stderr)
+            print('stream over UDP to %s:%d: bad handshake data' % addr,
+                  file=sys.stderr)
             sock.close()
             return
         sock.sendall(b'[bnb s->c]' + data[-2:])
@@ -286,18 +296,21 @@ class MetaClientSrv(MessageSocket):
         #print 'waiting for the last dot...'
         while 1:
             if not sock.wait(5.0):
-                print('udp connecting: timed out', file=sys.stderr)
+                print('stream over UDP to %s:%d: the handshake timed out'
+                      % addr, file=sys.stderr)
                 sock.close()
                 return
             data = sock.recv(200)
             if data:
                 break
         if data != b'^':
-            print('udp connecting: bad data', file=sys.stderr)
+            print('stream over UDP to %s:%d: bad handshake data' % addr,
+                  file=sys.stderr)
             sock.close()
             return
         #print 'done!'
-        self.game.newclient_threadsafe(sock, addr)
+        self.game.newclient_threadsafe(
+            sock, addr, 'stream over UDP (meta-server)')
 
     def msg_ping(self, origin, *rest):
         # ping time1  -->  pong time2 time1
@@ -322,15 +335,15 @@ class MetaClientSrv(MessageSocket):
             #print 'sleep(%r)' % delay
             if 0.0 <= delay <= 10.0:
                 time.sleep(delay)
-            print('synconnecting to', addr, file=sys.stderr)
             try:
                 s.settimeout(INDIRECT_WAIT)
                 s.connect(addr)
-            except error as e:
-                print('synconnecting:', str(e), file=sys.stderr)
+            except error:
+                pass
             else:
                 s.settimeout(None)
-                self.game.newclient_threadsafe(s, addr)
+                self.game.newclient_threadsafe(
+                    s, addr, 'TCP, simultaneous SYN (meta-server)')
         import _thread
         _thread.start_new_thread(connect, (origin, clientport, connecttime, s))
 
@@ -534,6 +547,7 @@ class MetaClientCli:
         import _thread
         self.metaserver = metaserver[:2]    # (host, port), TCP and UDP
         self.resultsocket = None
+        self.resulthow = None
         self.foundlock = _thread.allocate_lock()
         self.serverkey = serverkey
         self.backconnectport = backconnectport
@@ -568,12 +582,14 @@ class MetaClientCli:
             self.threadsleft()
             self.ev.wait1()
         self.ev2.wait1()
+        print('connected:', self.resulthow, file=sys.stderr)
         return self.resultsocket
 
-    def found(self, s):
+    def found(self, s, how):
         # the attempts run in threads of their own
         with self.foundlock:
             if self.resultsocket is None:
+                self.resulthow = how
                 self.resultsocket = s
                 return
         s.close()               # another way won meanwhile
@@ -619,13 +635,17 @@ class MetaClientCli:
         host, port = self.serverkey.split(':')
         port = int(port)
         s = socket(AF_INET, SOCK_STREAM)
+        print('trying a direct TCP connection to %s:%d' % (host, port),
+              file=sys.stderr)
         try:
             s.connect((host, port))
         except error as e:
-            print('direct connexion failed:', str(e), file=sys.stderr)
+            print('direct TCP connection to %s:%d failed: %s'
+                  % (host, port, e), file=sys.stderr)
         else:
-            print('direct connexion accepted.', file=sys.stderr)
-            self.found(s)
+            print('direct TCP connection to %s:%d accepted' % (host, port),
+                  file=sys.stderr)
+            self.found(s, 'direct TCP')
 
     def try_indirect_connect(self):
         import _thread, time
@@ -633,6 +653,8 @@ class MetaClientCli:
             self.s = connect(addr=self.metaserver)
         if not self.s:
             return
+        print('trying TCP through the meta-server: server back-connect'
+              ' and simultaneous SYN', file=sys.stderr)
         self.routemsg(RMSG_WAKEUP)
         self.startthread(self.try_backconnect)
         self.socketcache = {}
@@ -683,8 +705,8 @@ class MetaClientCli:
                         continue
                     if (msg[0] == RMSG_NO_HOST and
                             msg[1] == self.serverkey.encode('ascii')):
-                        print(('*** server %r is not registered'
-                                             ' on the meta-server' % (msg[1],)), file=sys.stderr)
+                        print('*** server %s is not registered on the'
+                              ' meta-server' % self.serverkey, file=sys.stderr)
                         self.fatalerror = True
                         sys.exit()
                     self.inputmsgqueue.append(msg)
@@ -711,12 +733,17 @@ class MetaClientCli:
         s1.listen(1)
         _, port = s1.getsockname()
         self.routemsg(RMSG_CONNECT, port)
-        print('listening for backward connection', file=sys.stderr)
+        print('waiting for a server TCP back-connect to port %d' % port,
+              file=sys.stderr)
         iwtd, owtd, ewtd = select([s1], [], [], INDIRECT_WAIT)
         if s1 in iwtd:
             s, addr = s1.accept()
-            print('accepted backward connection from', addr, file=sys.stderr)
-            self.found(s)
+            print('accepted the server TCP back-connect from %s:%d' % addr[:2],
+                  file=sys.stderr)
+            self.found(s, 'TCP, back-connect')
+        elif self.resultsocket is None:
+            print('server TCP back-connect to port %d: no answer' % port,
+                  file=sys.stderr)
 
     def send_ping(self):
         sys.stderr.write('. ')
@@ -730,22 +757,29 @@ class MetaClientCli:
         try:
             s.settimeout(INDIRECT_WAIT)
             s.connect(remoteaddr)
-        except error as e:
-            print('SYN connect failed:', str(e), file=sys.stderr)
+        except error:
             return
         s.settimeout(None)
-        print(('simultaneous SYN connect succeeded with %s:%d' %
-                              remoteaddr), file=sys.stderr)
-        self.found(s)
+        print('simultaneous TCP SYN connect to %s:%d succeeded' % remoteaddr,
+              file=sys.stderr)
+        self.found(s, 'TCP, simultaneous SYN')
 
     def try_udp_connect(self):
+        print('no TCP connection yet: trying the stream over UDP',
+              file=sys.stderr)
         # first with an introduction by the meta-server, where both sides
         # send; an older meta-server or server does not answer it
         self.attempt_udp_connect(punch=True)
         for i in range(3):     # three attempts
             if self.resultsocket is not None:
                 break
+            if i == 0:
+                print('stream over UDP: asking the server to send to us',
+                      file=sys.stderr)
             self.attempt_udp_connect()
+        if self.resultsocket is None:
+            print('stream over UDP: no connection after 3 asks',
+                  file=sys.stderr)
 
     def ask_punch(self, s, secret):
         """Ask the meta-server to introduce us to the server: return the
@@ -786,7 +820,11 @@ class MetaClientCli:
         if punch:
             punchaddr = self.ask_punch(s, secret)
             if punchaddr is None:
+                print('stream over UDP: no introduction by the meta-server',
+                      file=sys.stderr)
                 return
+            print('stream over UDP: introduced by the meta-server,'
+                  ' sending to %s:%d' % punchaddr, file=sys.stderr)
             deadline = time.time() + 3.5
         else:
             punchaddr = None
@@ -802,6 +840,8 @@ class MetaClientCli:
                 return
             now = time.time()
             if now >= deadline:
+                print('stream over UDP: no answer from the server',
+                      file=sys.stderr)
                 return
             timeout = deadline - now
             if punchaddr is not None:
@@ -845,18 +885,21 @@ class MetaClientCli:
         while len(data) < len(expected):
             #print 'waiting'
             if not sock.wait(2.5):
-                print('socket-over-udp timed out', file=sys.stderr)
+                print('stream over UDP: the handshake timed out',
+                      file=sys.stderr)
                 return
             #print 'we get:'
             data += sock.recv()
             #print repr(data)
         if data != expected:
-            print('bad udp data from', addr, file=sys.stderr)
+            print('stream over UDP: bad handshake data from %s:%d' % addr,
+                  file=sys.stderr)
         else:
             sock.sendall(b'^')
             sock.flush()
-            print('udp connexion handshake succeeded')
-            self.found(sock)
+            print('stream over UDP: the handshake succeeded with %s:%d'
+                  % addr, file=sys.stderr)
+            self.found(sock, 'stream over UDP')
 
     def acquire_udp_port(self):
         try:
@@ -872,7 +915,7 @@ class MetaClientCli:
                 if self.gotudpport:
                     PORTS['*udpsock*'] = s, self.gotudpport
                     udphost, udpport = self.gotudpport
-                    print(('udp port %d is visible from '
+                    print(('UDP port %d is visible from '
                                           'outside on %s:%d' % (
                         s.getsockname()[1], udphost, udpport)), file=sys.stderr)
                     self.startthread(self.try_udp_connect, max(0.0,

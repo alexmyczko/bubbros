@@ -450,7 +450,6 @@ class Client:
     self.udp_token = None
     addsocket('CLIENT', self.transport, self.input_handler)
     clients.append(self)
-    self.log('connected')
     self.send_buffer(self.initialdata)
 
   def opengame(self, game):
@@ -623,7 +622,7 @@ class Client:
         if fn:
           fn(self, *values[1:])
         else:
-          print("unknown message from", self.addr, ":", values)
+          print("unknown message from %s:%d:" % self.addr[:2], values)
       self.buf = data
     except Exception:
       # any message that we cannot take: only this client goes
@@ -664,7 +663,6 @@ then use the following address:
       extra = ""
     if infn:
       extra += " in " + infn
-    print('Disconnected by', self.addr, extra)
     self.log('disconnected' + extra)
     for p in list(self.players.values()):
       p._playerleaves()
@@ -693,18 +691,18 @@ then use the following address:
 
   def joinplayer(self, id, *rest):
     if id in self.players:
-      print("Note: player %s is already playing" % (self.addr+(id,),))
+      print("Note: player %d of %s:%d is already playing" % ((id,) + self.addr[:2]))
       return
     if game is None:
       return   # refusing new player before the game starts
     p = game.FnPlayers()[id]
     if p is None:
-      print("Too many players. New player %s refused." % (self.addr+(id,),))
+      print("Too many players. New player %d of %s:%d refused." % ((id,) + self.addr[:2]))
       self.msgl.append(message(MSG_PLAYER_KILL, id))
     elif p.isplaying():
-      print("Note: player %s is already played by another client" % (self.addr+(id,),))
+      print("Note: player %d of %s:%d is already played by another client" % ((id,) + self.addr[:2]))
     else:
-      print("New player %s" % (self.addr+(id,),))
+      print("New player %d of %s:%d" % ((id,) + self.addr[:2]))
       p._client = self
       p.playerjoin()
       p.setplayername('')
@@ -717,7 +715,7 @@ then use the following address:
     try:
       p = self.players[id]
     except KeyError:
-      print("Note: player %s is not playing" % (self.addr+(id,),))
+      print("Note: player %d of %s:%d is not playing" % ((id,) + self.addr[:2]))
     else:
       p._playerleaves()
 
@@ -728,7 +726,7 @@ then use the following address:
   def set_udp_port(self, port, *rest):
     # (an older client may send a host too: the frames go to its address)
     if port == MSG_BROADCAST_PORT:
-      self.log('set_udp_port: broadcast')
+      self.log('frames: by UDP broadcast')
       broadcast_clients[self] = 1
       #print "++++ Broadcasting ++++ to", self.addr
     else:
@@ -742,12 +740,12 @@ then use the following address:
         self.transport.close_udp()
         import udpovertcp
         self.sendframe = udpovertcp.SocketMarshaller(self.transport, self).send
-        self.log('set_udp_port: udp-over-tcp')
+        self.log('frames: in the TCP stream')
       else:
         try:
           self.transport.open_udp(port)
         except error as e:
-          print("Cannot set UDP socket to port", port, str(e), file=sys.stderr)
+          self.log('frames: none, cannot send to UDP port %d: %s' % (port, e))
           self.sendframe = None
           self.udpsockcounter = self.NEVER_SENT
         else:
@@ -756,7 +754,14 @@ then use the following address:
             self.setup_dyncompress()
           else:
             self.dyncompress = None
-        self.log('set_udp_port: %s %d' % (self.transport.udp_kind, port))
+          if self.transport.udp_kind == 'udp-over-udp':
+            self.log('frames: in the stream over UDP')
+          else:
+            dest = getattr(self.transport, 'udppeer', None) or (None, port)
+            if dest[0] in (None, self.addr[0]):
+              self.log('frames: over UDP to port %d' % dest[1])
+            else:
+              self.log('frames: over UDP to %s:%d' % dest)
 
   def enable_sound(self, sound_mode=1, *rest):
     if sound_mode != self.has_sound:
@@ -811,7 +816,7 @@ then use the following address:
     pass
 
   def log(self, message):
-    print(self.addr, message)
+    print('%s:%d' % self.addr[:2], message)
 
   def protocol_version(self, version, *rest):
     self.proto = version
@@ -919,7 +924,11 @@ def udp_learn(c, addr):
   # the client's datagrams come from 'addr', where its NAT lets in the
   # replies: send its frames there
   if c.transport is not None and c.transport.learned_udppeer != addr:
-    c.log('udp from %s:%d' % addr)
+    if c.transport.udppeer not in (None, addr):
+      if addr[0] == c.addr[0]:
+        c.log('frames: over UDP to port %d' % addr[1])
+      else:
+        c.log('frames: over UDP to %s:%d' % addr)
     c.transport.learn_udp_peer(addr)
 
 def udp_token(addr, token, *rest):
@@ -1113,7 +1122,7 @@ def opentcpsocket(port=None):
 
     def tcpsocket_handler(s=s):
       conn, addr = s.accept()
-      game.newclient(conn, addr)
+      game.newclient(conn, addr, 'direct TCP')
 
     addsocket('LISTEN', s, tcpsocket_handler)
     if u is not None:
@@ -1225,6 +1234,8 @@ class Game:
 
   def __init__(self):
     global game
+    import stdlog
+    stdlog.timestamps()
     s = opentcpsocket()
     self.address = HOSTNAME, socketports[s]
     bs = self.broadcast_s = openbroadcastsocket()
@@ -1240,7 +1251,7 @@ class Game:
 
   def openserver(self):
     ps = openpingsocket()
-    print('%s server at %s:%d, Broadcast %d, UDP %d' % (
+    print('%s server at %s:%d, Broadcast %d, Ping %d' % (
       self.FnDesc, self.address[0], self.address[1],
       displaysockport(self.broadcast_s), displaysockport(ps)))
 
@@ -1342,12 +1353,13 @@ class Game:
   def updateboard(self):
     pass
 
-  def newclient(self, conn, addr):
+  def newclient(self, conn, addr, how):
     if len(clients)==MAX_CLIENTS:
-      print("Too many connections; refusing new connection from", addr)
+      print("Too many connections; refusing new connection from %s:%d"
+            % addr[:2])
       conn.close()
     else:
-      print('Connected by', addr)
+      print('%s:%d connected:' % addr[:2], how)
       try:
         c = FnClient(conn, addr)
       except error as e:
@@ -1356,8 +1368,8 @@ class Game:
         if game is not None:
           c.opengame(game)
 
-  def newclient_threadsafe(self, conn, addr):
-    self.pendingclients.insert(0, (conn, addr))
+  def newclient_threadsafe(self, conn, addr, how):
+    self.pendingclients.insert(0, (conn, addr, how))
 
   def udp_endpoint(self):
     "The game's UDP socket (UdpEndpoint), or None."

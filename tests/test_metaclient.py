@@ -395,7 +395,7 @@ class UdpHandshake(unittest.TestCase):
         class Game:
             def udp_endpoint(self):
                 return Endpoint()
-            def newclient_threadsafe(self, sock, addr):
+            def newclient_threadsafe(self, sock, addr, how):
                 joined.append(sock)
         a, b = socket.socketpair()
         self.addCleanup(a.close)
@@ -474,8 +474,8 @@ class Found(unittest.TestCase):
         first, second = socket.socketpair()
         self.addCleanup(first.close)
         self.addCleanup(second.close)
-        cli.found(first)
-        cli.found(second)
+        cli.found(first, 'test')
+        cli.found(second, 'test')
         self.assertIs(cli.resultsocket, first)
         self.assertEqual(second.fileno(), -1)
 
@@ -488,7 +488,7 @@ class Found(unittest.TestCase):
         start = threading.Event()
         def find(s):
             start.wait()
-            cli.found(s)
+            cli.found(s, 'test')
         threads = [threading.Thread(target=find, args=(s,)) for s in socks]
         for t in threads:
             t.start()

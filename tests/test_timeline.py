@@ -20,7 +20,9 @@ def run(*args, hashseed='1'):
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          env=env, check=True, universal_newlines=True)
     assert 'Traceback' not in out.stderr, out.stderr
-    return out.stdout.splitlines()
+    # without the time the server puts on each line
+    return [line[11:] if line[:1] == '[' else line
+            for line in out.stdout.splitlines()]
 
 def passes(lines, after=None):
     """{pass: (screen digest, state digest)}, from the line 'after' on."""
