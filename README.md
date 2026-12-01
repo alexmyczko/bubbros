@@ -83,6 +83,15 @@ The server prints the PORT it listens on.
 `python3 bubbob/bb.py --help` and `python3 display/Client.py --help` list
 the options.
 
+There is also a client in Java, the old web applet, which now runs on
+its own:
+
+    cd java && javac pclient.java
+    java pclient localhost:PORT HTTPPORT NAME
+
+HTTPPORT, the server's web port, gives the sounds; NAME is the first
+player's name. Both may be left out.
+
 ## Internet games
 
 Games on your local network show up by themselves, and you can always
