@@ -1,4 +1,3 @@
-import java.applet.*;
 import java.awt.*;
 import java.awt.image.*;
 import java.awt.event.*;
@@ -7,9 +6,126 @@ import java.net.*;
 import java.util.*;
 import java.util.zip.*;
 import java.lang.*;
+import javax.sound.sampled.*;
 
 
-public class pclient extends Applet {
+/* The Bub & Bob client in Java.  It was an applet; browsers no longer
+   run applets, so it now runs on its own:
+
+       java pclient host:port [httpport] [name]
+
+   host:port is the game server, as given to bubbros-client.  httpport
+   is the server's web port, which serves the sounds; without it the
+   game is silent.  name is the name of the first player. */
+
+public class pclient extends Panel {
+
+    // Settings, as the applet's <param> tags once gave them
+
+    public Properties params = new Properties();
+    public Frame frame = null;
+
+    public String getParameter(String name) {
+        return params.getProperty(name);
+    }
+
+    public void showStatus(String text) {
+        System.err.println(text);
+        if (frame != null)
+            frame.setTitle("Bub & Bob: " + text);
+    }
+
+    public static void usage() {
+        System.err.println("usage: java pclient host:port [httpport] [name]");
+        System.exit(2);
+    }
+
+    public static void main(String[] argv) {
+        final pclient client = new pclient();
+        if (argv.length < 1 || argv.length > 3)
+            usage();
+        int colon = argv[0].lastIndexOf(':');
+        if (colon <= 0)
+            usage();
+        client.params.setProperty("gamesrv", argv[0].substring(0, colon));
+        client.params.setProperty("gameport", argv[0].substring(colon+1));
+        if (argv.length > 1 && argv[1].length() > 0)
+            client.params.setProperty("httpport", argv[1]);
+        if (argv.length > 2)
+            client.params.setProperty("player0", argv[2]);
+
+        Frame frame = new Frame("Bub & Bob");
+        client.frame = frame;
+        frame.addWindowListener(new WindowAdapter() {
+            public void windowClosing(WindowEvent e) {
+                client.stop();
+                client.destroy();
+                System.exit(0);
+            }
+        });
+        client.setPreferredSize(new Dimension(640, 480));
+        frame.add(client);
+        frame.pack();
+        frame.setVisible(true);
+        client.init();
+        client.start();
+        client.requestFocus();
+    }
+
+    // Sounds, fetched from the server's web port
+
+    class Sample implements Runnable {
+        URL url;
+        Clip clip = null;
+
+        Sample(URL aurl) {
+            url = aurl;
+            Thread t = new Thread(this);
+            t.setDaemon(true);
+            t.start();
+        }
+
+        public void run() {
+            try {
+                AudioInputStream in = AudioSystem.getAudioInputStream(
+                    new BufferedInputStream(url.openStream()));
+                // the server sends 8-bit u-law; sound cards want PCM
+                in = AudioSystem.getAudioInputStream(
+                    AudioFormat.Encoding.PCM_SIGNED, in);
+                Clip c = AudioSystem.getClip();
+                c.open(in);
+                clip = c;
+            }
+            catch (Exception e) {
+                System.err.println("no sound " + url + ": " + e);
+            }
+        }
+
+        public void play() {
+            Clip c = clip;
+            if (c != null) {
+                c.stop();
+                c.setFramePosition(0);
+                c.start();
+            }
+        }
+    }
+
+    public Sample getSample(int key) {
+        String host = getParameter("gamesrv");
+        String port = getParameter("httpport");
+        if (host == null || port == null)
+            return null;
+        try {
+            return new Sample(new URL("http", host, Integer.parseInt(port),
+                                      "/sample.wav?code=" +
+                                      Integer.toString(key)));
+        }
+        catch (MalformedURLException | NumberFormatException e) {
+            return null;
+        }
+    }
+
 
     // Utilities
 
@@ -320,7 +436,7 @@ public class pclient extends Applet {
         public byte[] spriteData = new byte[0];
         public int validDataLen = 0;
         public Image tbCache;
-        public AudioClip[] samples = new AudioClip[0];
+        public Sample[] samples = new Sample[0];
         public int[] playingSounds = new int[0];
 
         Playfield(pclient aclient, int width, int height, Color bkgnd) {
@@ -332,8 +448,15 @@ public class pclient extends Applet {
             backGC.setColor(bkgnd);
             backGC.fillRect(0, 0, width, height);
             backGC.dispose();
-            client.resize(width, height);
             client.setBackground(bkgnd);
+            client.setPreferredSize(new Dimension(width, height));
+            if (client.frame != null) {
+                EventQueue.invokeLater(new Runnable() {
+                    public void run() {
+                        client.frame.pack();
+                    }
+                });
+            }
 
             int[] pixelData = new int[32*TASKBAR_HEIGHT];
             int target = 0;
@@ -362,14 +485,12 @@ public class pclient extends Applet {
                 key = (key & 0xFF) | (((int) pendingBuffer[base]) << 8);
                 if (0 <= key && key <= 9999) {   /* safety bound check */
                     if (key >= samples.length) {
-                        AudioClip[] newclip = new AudioClip[key+5];
+                        Sample[] newclip = new Sample[key+5];
                         System.arraycopy(samples, 0, newclip, 0, samples.length);
                         samples = newclip;
                     }
                     if (samples[key] == null) {
-                        String filename = "sample.wav?code=" +
-                            Integer.toString(key);
-                        samples[key] = getAudioClip(getCodeBase(), filename);
+                        samples[key] = getSample(key);
                     }
                     else if (playingSounds.length > key &&
                              playingSounds[key] > 0) {
@@ -948,7 +1069,7 @@ public class pclient extends Applet {
         }
     }
 
-    // Applet methods
+    // Start and stop, as the browser called them for the applet
 
     public SocketListener socklistener = null;
     public SocketDisplayer sockdisplayer = null;
@@ -961,7 +1082,7 @@ public class pclient extends Applet {
 
             String gamesrv = getParameter("gamesrv");
             if (gamesrv == null) {
-                gamesrv = getDocumentBase().getHost();
+                gamesrv = "localhost";
             }
             param = getParameter("gameport");
             if (param != null) {
