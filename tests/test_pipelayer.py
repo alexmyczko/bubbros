@@ -68,7 +68,14 @@ class TestPipeLayer(unittest.TestCase):
         self.check(lose=0.3, seed=1)
 
     def test_lossy_reordering_link(self):
-        self.check(lose=0.2, reorder=True, seed=2)
+        for seed in range(2, 12):
+            with self.subTest(seed=seed):
+                self.check(lose=0.2, reorder=True, seed=seed)
+
+    def test_reordering_link(self):
+        for seed in range(5):
+            with self.subTest(seed=seed):
+                self.check(reorder=True, seed=seed)
 
     def test_short_packet_is_invalid(self):
         from pipelayer import InvalidPacket
@@ -130,6 +137,41 @@ class TestTimeout(unittest.TestCase):
         self.assertIsNone(self.a.out_oldest)
         # its time-out comes all the same, 1 s after its last packet
         self.assertEqual(self.repeat(1.5)[0][2:], self.sent[2:])
+
+
+class TestLateAck(unittest.TestCase):
+    """A packet that comes after a newer one carries an ACK that is out
+    of date: its payload is taken all the same, its ACK and flags are
+    not."""
+
+    def setUp(self):
+        self.a = PipeLayer((1, 2))
+        self.b = PipeLayer((2, 1))
+        self.a.settime(0.0)
+        self.b.settime(0.0)
+        self.a.queue(b'frame 1')
+        self.b.decode(self.a.encode(100))
+        self.b.queue(b'left')
+        self.first = self.b.encode(100)     # acknowledges frame 1
+        self.a.queue(b'frame 2')
+        self.b.decode(self.a.encode(100))
+        self.b.queue(b'jump')
+        self.second = self.b.encode(100)    # acknowledges frame 2
+
+    def test_late_payload_is_taken(self):
+        self.assertEqual(self.a.decode(self.second), b'')   # held
+        self.assertEqual(self.a.decode(self.first), b'leftjump')
+        self.assertFalse(self.a.out_oldpackets)  # the newer ACK stands
+
+    def test_late_flags_are_not_taken(self):
+        self.a.decode(self.second)
+        late = bytes([pipelayer.FLAG_NAK]) + self.first[1:]
+        self.assertEqual(self.a.decode(late), b'leftjump')
+        self.assertFalse(self.a.out_queue)      # nothing sent again
+
+    def test_in_order(self):
+        self.assertEqual(self.a.decode(self.first), b'left')
+        self.assertEqual(self.a.decode(self.second), b'jump')
 
 
 class TestFullWindow(unittest.TestCase):

@@ -177,10 +177,12 @@ class PipeLayer(object):
             # invalid, but can occur as a late repetition (the empty packet
             # of a peer whose window is full has in_diff == max_old_packets)
             return b''
-        if ack_diff != len(self.out_oldpackets):
+        if ack_diff > len(self.out_oldpackets):
+            # a packet that comes after a newer one (reordering): its ACK
+            # and flags are out of date, only its payload counts
+            in_flags = None
+        elif ack_diff != len(self.out_oldpackets):
             # forget all acknowledged packets
-            if ack_diff > len(self.out_oldpackets):
-                return b''   # invalid, but can occur with packet reordering
             while len(self.out_oldpackets) > ack_diff:
                 #print ' '*self._dump_indent, '--- POP', repr(self.out_oldpackets[-1])
                 self.out_oldpackets.pop()
