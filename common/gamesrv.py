@@ -4,10 +4,10 @@ from select import select
 from struct import pack, unpack
 import zlib, os, random, struct, sys
 from hashlib import md5
-from time import time, ctime
+from time import time, ctime, monotonic
 from msgstruct import *
 from errno import EWOULDBLOCK
-from transport import gettransport, BroadcastTransport, UdpEndpoint
+from transport import gettransport, UdpEndpoint
 
 
 SERVER_TIMEOUT = 7200   # 2 hours without any connection or port activity
@@ -448,6 +448,7 @@ class Client:
     self.proto = 1
     self.dyncompress = None
     self.udp_token = None
+    self.udp_trial = None       # [until, port, bytes sent], see udp_trial_start
     addsocket('CLIENT', self.transport, self.input_handler)
     clients.append(self)
     self.log('connected')
@@ -458,9 +459,6 @@ class Client:
       self.initialdata += (game.FnDesc + '\n').encode('utf-8')
       self.initialized = 1
     if self.initialized == 1:
-      if game.broadcast_port:
-        self.initialdata += message(MSG_BROADCAST_PORT, game.broadcast_port)
-        game.trigger_broadcast()
       self.initialdata += game.deffieldmsg()
     else:
       self.msgl.append(game.deffieldmsg())
@@ -471,7 +469,7 @@ class Client:
       for id in list(c.players.keys()):
         self.msgl.append(message(MSG_PLAYER_JOIN, id, c is self))
 
-  def emit(self, udpdata, broadcast_extras):
+  def emit(self, udpdata):
     # a stream over UDP (see socketoverudp.py) does not notice by itself
     # that its peer is gone
     check_silence = getattr(self.transport, 'check_silence', None)
@@ -489,40 +487,35 @@ class Client:
         self.send_buffer(buffer)
       if self.sendframe is not None:
         if self.sounds:
-          if broadcast_extras is None or self not in broadcast_clients:
-            udpdata = b''.join(list(self.sounds.keys()) + [udpdata])
-          else:
-            broadcast_extras.update(self.sounds)
+          udpdata = b''.join(list(self.sounds.keys()) + [udpdata])
           for key, value in list(self.sounds.items()):
             if value:
               self.sounds[key] = value-1
             else:
               del self.sounds[key]
-        if broadcast_extras is None or self not in broadcast_clients:
-          if self.dyncompress is not None:
-            udpdatas = self.dynamic_compress(udpdata)
-          else:
-            udpdatas = [udpdata]
-          for udpdata in udpdatas:
-            try:
-              self.udpsockcounter += self.sendframe(udpdata)
-            except error as e:
-              # a frame that cannot go now is dropped: the next one
-              # replaces it
-              print('frame for %s:%d dropped: %s'
-                    % (tuple(self.addr[:2]) + (e,)), file=sys.stderr)
+        if self.dyncompress is not None:
+          udpdatas = self.dynamic_compress(udpdata)
+        else:
+          udpdatas = [udpdata]
+        for udpdata in udpdatas:
+          try:
+            self.udpsockcounter += self.sendframe(udpdata)
+          except error as e:
+            # a frame that cannot go now is dropped: the next one
+            # replaces it
+            print('frame for %s:%d dropped: %s'
+                  % (tuple(self.addr[:2]) + (e,)), file=sys.stderr)
+        if self.udp_trial is not None:
+          self.udp_trial_frame(udpdata)
       if self.has_music > 1 and NOW >= self.musicstreamer:
         self.musicstreamer += 0.99
         self.sendmusicdata()
       # a ping once the first kbyte of frames is sent, then 0.8 s later,
       # 0.2 s more each time, up to 2.4 s, with the bytes of frames sent
       # to this client as kbytes and the bytes left over (see msg_ping()
-      # in pclient.py); 0 to a broadcast client, whose frames go to all
-      # of them at once
+      # in pclient.py)
       if not self.msgl and abs(NOW - self.last_ping) > self.ping_delay:
-        if self in broadcast_clients:
-          self.msgl.append(message(MSG_PING, 0))
-        elif self.udpsockcounter >= 1024:
+        if self.udpsockcounter >= 1024:
           # (the counter is NEVER_SENT when the frames cannot be sent)
           self.msgl.append(message(MSG_PING,
                                    min(self.udpsockcounter>>10, 0x7FFFFFFF),
@@ -668,10 +661,6 @@ then use the following address:
     self.log('disconnected' + extra)
     for p in list(self.players.values()):
       p._playerleaves()
-    try:
-      del broadcast_clients[self]
-    except KeyError:
-      pass
     clients.remove(self)
     udp_tokens.pop(self.udp_token, None)
     self.sendframe = None
@@ -725,38 +714,56 @@ then use the following address:
     p = game.FnPlayers()[id]
     p.setplayername(name.decode('utf-8', 'replace'))
 
+  def udp_trial_start(self, port, *rest):
+    # The frames go in the TCP stream, after too much loss over UDP: for
+    # UDP_TRIAL_TIME they go over UDP to 'port' too, then the client is
+    # told the bytes sent (MSG_UDP_TRIAL), and it asks for the frames
+    # over UDP again if enough came in.
+    endpoint = getattr(self.transport, 'endpoint', None)
+    if (endpoint is None or not isinstance(port, int) or
+        not 0 < port < 65536):
+      self.msgl.append(message(MSG_UDP_TRIAL, 0))   # no trial
+      return
+    # the client's token (see udp_datagram()) says where they go
+    self.transport.learned_udppeer = None
+    self.udp_trial = [NOW + UDP_TRIAL_TIME, port, 0]
+
+  def udp_trial_frame(self, udpdata):
+    until, port, sent = self.udp_trial
+    if NOW >= until:
+      self.msgl.append(message(MSG_UDP_TRIAL, sent))
+      self.udp_trial = None
+      return
+    dest = (self.transport.learned_udppeer or
+            (self.transport.getpeername()[0], port))
+    try:
+      self.udp_trial[2] += self.transport.endpoint.sendto(udpdata, dest)
+    except error:
+      pass
+
   def set_udp_port(self, port, *rest):
     # (an older client may send a host too: the frames go to its address)
-    if port == MSG_BROADCAST_PORT:
-      self.log('set_udp_port: broadcast')
-      broadcast_clients[self] = 1
-      #print "++++ Broadcasting ++++ to", self.addr
+    if port == MSG_INLINE_FRAME or port == 0:
+      # client requests data in-line on the TCP stream
+      self.dyncompress = None
+      self.transport.close_udp()
+      import udpovertcp
+      self.sendframe = udpovertcp.SocketMarshaller(self.transport, self).send
+      self.log('set_udp_port: udp-over-tcp')
     else:
       try:
-        del broadcast_clients[self]
-      except KeyError:
-        pass
-      if port == MSG_INLINE_FRAME or port == 0:
-        # client requests data in-line on the TCP stream
-        self.dyncompress = None
-        self.transport.close_udp()
-        import udpovertcp
-        self.sendframe = udpovertcp.SocketMarshaller(self.transport, self).send
-        self.log('set_udp_port: udp-over-tcp')
+        self.transport.open_udp(port)
+      except error as e:
+        print("Cannot set UDP socket to port", port, str(e), file=sys.stderr)
+        self.sendframe = None
+        self.udpsockcounter = self.NEVER_SENT
       else:
-        try:
-          self.transport.open_udp(port)
-        except error as e:
-          print("Cannot set UDP socket to port", port, str(e), file=sys.stderr)
-          self.sendframe = None
-          self.udpsockcounter = self.NEVER_SENT
+        self.sendframe = self.transport.send_udp
+        if self.proto >= 3:
+          self.setup_dyncompress()
         else:
-          self.sendframe = self.transport.send_udp
-          if self.proto >= 3:
-            self.setup_dyncompress()
-          else:
-            self.dyncompress = None
-        self.log('set_udp_port: %s %d' % (self.transport.udp_kind, port))
+          self.dyncompress = None
+      self.log('set_udp_port: %s %d' % (self.transport.udp_kind, port))
 
   def enable_sound(self, sound_mode=1, *rest):
     if sound_mode != self.has_sound:
@@ -813,8 +820,15 @@ then use the following address:
   def log(self, message):
     print(self.addr, message)
 
-  def protocol_version(self, version, *rest):
+  def hello(self, version, *rest):
     self.proto = version
+    if version >= 4 and rest:
+      # the secret of its join through the meta-server: its other ways
+      # stop (see JoinWays in metaserver/metaclient.py)
+      for fn in joined_hooks:
+        fn(rest[0])
+    if version >= 4:
+      self.msgl.append(message(MSG_HELLO, PROTOCOL_VERSION))
     endpoint = getattr(self.transport, 'endpoint', None)
     if version >= 4 and endpoint is not None and self.udp_token is None:
       # the client sends this token to our UDP port, and we learn from
@@ -839,7 +853,7 @@ then use the following address:
 ##      self.known_files[filename] = md5sum
 
   MESSAGES = {
-    CMSG_PROTO_VERSION: protocol_version,
+    CMSG_HELLO        : hello,
     CMSG_ADD_PLAYER   : joinplayer,
     CMSG_REMOVE_PLAYER: remove_player,
     CMSG_UDP_PORT     : set_udp_port,
@@ -849,6 +863,7 @@ then use the following address:
     CMSG_PONG         : pong,
     CMSG_DATA_REQUEST : md5_data_request,
     CMSG_PLAYER_NAME  : set_player_name,
+    CMSG_UDP_TRIAL    : udp_trial_start,
 ##    CMSG_DEF_FILE     : def_file,
     }
 
@@ -862,7 +877,7 @@ class SimpleClient(Client):
                                *[ico.code for ico in icolist]))
       num += 1
   
-  def cmsg_key(self, pid, keynum):
+  def cmsg_key(self, pid, keynum, *rest):
     if game is not None:
       try:
         player = self.players[pid]
@@ -879,10 +894,10 @@ class SimpleClient(Client):
 
 
 MAX_CLIENTS = 32
+UDP_TRIAL_TIME = 5.0    # see Client.udp_trial_start()
 
 clients = []
 FnClient = SimpleClient
-broadcast_clients = {}
 filereaders = {}
 bitmaps = {}
 memorybitmaps = {}   # {(data, colorkey): MemoryBitmap}
@@ -896,6 +911,7 @@ game = None
 sounds_muted = 0
 serversockets = {}
 udp_tokens = {}         # {token: Client}
+joined_hooks = []       # called with a client's join secret
 
 def udp_datagram(data, addr):
   """A datagram on the game's UDP port."""
@@ -1187,24 +1203,6 @@ def openhttpsocket(ServerClass=None, HandlerClass=None,
     addsocket('HTTPLOOP', caller.wakesock, caller.run_pending, port=0)
   return s
 
-BROADCAST_PORT_RANGE = range(18000, 19000)
-#BROADCAST_MESSAGE comes from msgstruct
-BROADCAST_DELAY      = 0.6180
-BROADCAST_DELAY_INCR = 2.7183
-
-def openbroadcastsocket(broadcastport=None):
-  s = findsocket('BROADCAST')
-  if s is None:
-    port = (broadcastport or PORTS.get('BROADCAST') or
-            random.choice(BROADCAST_PORT_RANGE))
-    try:
-      s = BroadcastTransport(port)
-    except error as e:
-      print("Cannot broadcast", str(e), file=sys.stderr)
-      return None
-    addsocket('BROADCAST', s, port=port)
-  return s
-
 def displaysockport(s):
   return socketports.get(s, 'off')
 
@@ -1227,9 +1225,6 @@ class Game:
     global game
     s = opentcpsocket()
     self.address = HOSTNAME, socketports[s]
-    bs = self.broadcast_s = openbroadcastsocket()
-    self.broadcast_port = socketports.get(bs)
-    self.broadcast_next = None
     self.nextframe = time()
     clearsprites()
     game = self
@@ -1240,9 +1235,8 @@ class Game:
 
   def openserver(self):
     ps = openpingsocket()
-    print('%s server at %s:%d, Broadcast %d, UDP %d' % (
-      self.FnDesc, self.address[0], self.address[1],
-      displaysockport(self.broadcast_s), displaysockport(ps)))
+    print('%s server at %s:%d, Ping %s' % (
+      self.FnDesc, self.address[0], self.address[1], displaysockport(ps)))
 
     hs = openhttpsocket()
     if hs:
@@ -1262,11 +1256,6 @@ class Game:
     if recording:
       recording.start()
       recording.write(self.deffieldmsg())
-
-  def trigger_broadcast(self):
-    assert self.broadcast_s is not None
-    game.broadcast_delay = BROADCAST_DELAY
-    game.broadcast_next  = time() + self.broadcast_delay
 
   def deffieldmsg(self):
     return message(MSG_DEF_PLAYFIELD,
@@ -1293,37 +1282,15 @@ class Game:
       if delay<0.0:
         self.nextframe = NOW
         delay = 0.0
-    if self.broadcast_next is not None and NOW >= self.broadcast_next:
-      if not clients:
-        self.broadcast_next = None
-      else:
-        try:
-          self.broadcast_s.send_udp(BROADCAST_MESSAGE)
-          #print "Broadcast ping"
-        except error:
-          pass  # ignore failed broadcasts
-        self.broadcast_next = time() + self.broadcast_delay
-        self.broadcast_delay *= BROADCAST_DELAY_INCR
     return delay
 
   def sendudpdata(self):
     sprites[0] = b''
     udpdata = b''.join(sprites)
-    if len(broadcast_clients) >= 2:
-      broadcast_extras = {}
-    else:
-      broadcast_extras = None
     for c in clients[:]:
-      c.emit(udpdata, broadcast_extras)
+      c.emit(udpdata)
     if recording:
       recording.udpdata(udpdata)
-    if broadcast_extras is not None:
-      udpdata = b''.join(list(broadcast_extras.keys()) + [udpdata])
-      try:
-        self.broadcast_s.send_udp(udpdata)
-        #print "Broadcast UDP data"
-      except error:
-        pass  # ignore failed broadcasts
 
   def FnExtraDesc(self):
     players = 0
@@ -1373,7 +1340,7 @@ def recursiveloop(endtime, extra_sockets):
     else:
       delay = 5.0
     iwtd = extra_sockets + list(serversockets.keys())
-    timediff = max(0.0, endtime - time())
+    timediff = max(0.0, endtime - monotonic())   # see find_servers()
     iwtd, owtd, ewtd = select(iwtd, [], iwtd, min(delay, timediff))
     if ewtd:
       if game:

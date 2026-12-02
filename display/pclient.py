@@ -8,7 +8,7 @@ import time
 from common.msgstruct import *
 from common.pixmap import decodepixmap, cliprect
 from common import hostchooser, configfile
-from common.transport import NativeTransport
+from common.transport import NativeTransport, UDP_ERROR_REPORTS
 import modes
 from modes import KeyPressed, KeyReleased
 import caching
@@ -25,6 +25,11 @@ import caching
 UDP_EXPECTED_RATIO = 0.60
 UDP_RECOVERED_RATIO = 0.90
 UDP_WINDOW = (12, 10, 9, 8)
+# after a switch to udp_over_tcp for packet loss, a server of 4 and up
+# is asked every UDP_RETRY_DELAY for a trial: the frames over UDP too, a
+# while, while they still come over TCP; back to UDP only if at least
+# UDP_RECOVERED_RATIO of the trial's bytes came in
+UDP_RETRY_DELAY = 60.0
 
 
 def loadpixmap(dpy, data, colorkey=None):
@@ -107,10 +112,40 @@ class DataChunk(caching.Data):
             callback(self)
 
 
+def frames_from_outside(serverhost):
+    """Do the frames come through a NAT, so that the client names the
+    port the meta-server saw, not its own?  Yes unless the server's address
+    is not a public one: then no NAT is between (a LAN, this machine, a
+    carrier's network).  It matters for a server of 3 or older: one of 4
+    sends them to where the client's token comes from."""
+    import ipaddress
+    try:
+        return ipaddress.ip_address(serverhost).is_global
+    except ValueError:
+        return True
+
+def pong_answer(join, sockaddr):
+    """What the pings of the local network are answered (see
+    hostchooser.answer_ping()): (the game's address, the meta-server it is
+    joined through or None).  A server at our own machine's address is
+    given with no host, as a server answers: the one the answer comes
+    from.  'join': PORTS['*join*'] after a join through the meta-server."""
+    if join is not None:
+        return join[1], join[2]
+    if sockaddr[0].startswith('127.'):
+        return ('', sockaddr[1]), None
+    return sockaddr, None
+
+
 class Playfield:
     TASKBAR_HEIGHT = 48
     udp_token = None            # (port, token) from MSG_UDP_TOKEN
+    server_proto = 3            # the server's version (MSG_HELLO)
     udp_punch_next = udp_punch_until = 0.0
+    udp_retry_at = None         # when to try UDP again (UDP_RETRY_DELAY)
+    trialsock = None            # the UDP socket of a trial
+    trialbytes = 0
+    trial_punch_next = 0.0
     
     def __init__(self, s, sockaddr):
         self.s = s
@@ -145,7 +180,13 @@ class Playfield:
 ##                self.gameident, self.datapath = (self.gameident[:i].strip(),
 ##                                                 self.gameident[i+1:-1])
         print("connected to %r." % self.gameident)
-        self.transport.sendall_tcp(message(CMSG_PROTO_VERSION, 4))
+        # after a join through the meta-server, its secret: the server
+        # stops the join's other ways (see JoinWays in metaclient.py)
+        join = PORTS.pop('*join*', None)
+        self.transport.sendall_tcp(message(
+            CMSG_HELLO, PROTOCOL_VERSION,
+            *(() if join is None else (join[0],))))
+        self.pong = pong_answer(join, sockaddr)
 
     def setup(self, mode, udp_over_tcp):
         self.playing = {}   # 0, 1, or 'l' for local
@@ -175,8 +216,6 @@ class Playfield:
             self.trackcfgfile = configfile.path(DataChunk.SOURCEDIR)
         self.udpsock = None
         self.udpsock_low = None
-        self.udpsock2 = None
-        self.accepted_broadcast = 0
         self.tcpbytecounter = 0
         self.udpbytecounter = 0
         # (sent by the server, received) at the start and at the pings
@@ -218,13 +257,13 @@ class Playfield:
             self.dpy.raise_window()
 
     def mainloop(self):
+        # none if the port is taken (by a program that does not share it)
         pss = hostchooser.serverside_ping()
-        self.initial_iwtd = [self.s, pss]
+        self.initial_iwtd = [self.s] + ([pss] if pss is not None else [])
         self.iwtd = self.initial_iwtd[:]
         self.animdelay = 0.0
         inbuf = self.process_inbuf(self.initialbuf)
         self.initialbuf = b""
-        errors = 0
         check_silence = getattr(self.s, 'check_silence', None)
         while 1:
             if self.dpy:
@@ -237,8 +276,12 @@ class Playfield:
                     print("Disconnected:", e)
                     return
             self.animdelay = 0.5
-            if self.udp_token:
-                self.udp_punch()
+            self.udp_punch()
+            if (self.udp_retry_at is not None and
+                    time.monotonic() >= self.udp_retry_at):
+                self.start_udp_trial()
+            if self.trialsock is not None:
+                self.trial_punch()
             if self.raise_requested and self.dpy:
                 self.raise_window()
             if self.dpy:
@@ -260,10 +303,17 @@ class Playfield:
                         except BlockingIOError:
                             break       # nothing there after all
                         except error as e:
-                            print(e, file=sys.stderr)
-                            errors += 1
-                            if errors > 10:
-                                raise
+                            if e.errno in UDP_ERROR_REPORTS:
+                                # an error report (ICMP, Windows): e.g. for
+                                # our datagram to a port where nothing
+                                # listens
+                                iwtd, owtd, ewtd = select(self.iwtd, [],
+                                                          [], 0)
+                                continue
+                            # the socket does not work: the frames go in
+                            # the game's connection (a trial may bring
+                            # them back)
+                            self.fall_back_to_tcp('UDP error: %s' % e)
                             break
                         if udpdata[:1] == b'.':
                             # a control datagram, not a frame
@@ -278,19 +328,6 @@ class Playfield:
                         iwtd, owtd, ewtd = select(self.iwtd, [], [], 0)
                     if udpdata1 is not None:
                         self.update_sprites(udpdata1)
-                if self.udpsock2 in iwtd:
-                    while self.udpsock2 in iwtd:
-                        udpdata = self.udpsock2.recv(65535)
-                        self.udpbytecounter += len(udpdata)
-                        if udpdata == BROADCAST_MESSAGE:
-                            if not self.accepted_broadcast:
-                                self.transport.sendall_tcp(message(CMSG_UDP_PORT, MSG_BROADCAST_PORT))
-                                self.accepted_broadcast = 1
-                                #self.udpsock_low = None
-                            udpdata = b''
-                        iwtd, owtd, ewtd = select(self.iwtd, [], [], 0)
-                    if udpdata and self.accepted_broadcast:
-                        self.update_sprites(udpdata)
                 if self.pending_udp_data:
                     self.update_sprites(self.pending_udp_data)
                     self.pending_udp_data = b''
@@ -304,8 +341,11 @@ class Playfield:
                         self.animdelay = min(self.animdelay, d)
                 if erasetb:
                     self.erase_taskbar(erasetb)
+            if self.trialsock is not None and self.trialsock in iwtd:
+                self.read_trial()
             if pss in iwtd:
-                hostchooser.answer_ping(pss, self.gameident, self.sockaddr)
+                addr, meta = self.pong
+                hostchooser.answer_ping(pss, self.gameident, addr, meta=meta)
 
     def process_inbuf(self, inbuf):
         while inbuf:
@@ -465,7 +505,7 @@ class Playfield:
         t0, n = self.painttimes
         n = n + 1
         if n == 50:
-            t = time.time()
+            t = time.monotonic()
             t, t0 = t-t0, t
             if t:
                 print("%.2f images per second,  %.1f kbytes per second" % (
@@ -478,7 +518,7 @@ class Playfield:
     def get_taskbar(self):
         y0 = self.height - self.TASKBAR_HEIGHT
         iconlist = []
-        f = 1.5 * time.time()
+        f = 1.5 * time.monotonic()
         f = f-int(f)
         pi = list(self.playericons.items())
         pi.sort()
@@ -553,27 +593,14 @@ class Playfield:
         elif self.pending_udp_data is not None:
             port = MSG_INLINE_FRAME
         else:
-            peer = None
-            if self.udp_token:
-                peer = self.transport.getpeername()[0], self.udp_token[0]
             if '*udpsock*' in PORTS:
-                # the port seen from outside by the meta-server
-                udpsock, (_, port) = PORTS['*udpsock*']
-                self.transport.bind_udp(sock=udpsock, peer=peer)
+                udpsock, (host, outside) = PORTS['*udpsock*']
+                port = self.open_udp_frames(sock=udpsock)
+                if host and frames_from_outside(
+                        self.transport.getpeername()[0]):
+                    port = outside      # the port the meta-server saw
             else:
-                _, port = self.transport.bind_udp(
-                    PORTS.get('CLIENT', INADDR_ANY), peer=peer)
-            self.udpsock = self.transport.udpsock
-            # Send a datagram to the server: our NAT then lets in what
-            # comes from there.  A server that gave us a token learns
-            # from where it came, and sends the frames there.
-            if self.udp_token:
-                self.udp_punch_until = time.time() + 5.0
-                self.udp_punch()
-            else:
-                self.transport.send_udp(b'.')
-            self.iwtd.append(self.udpsock)
-            self.initial_iwtd.append(self.udpsock)
+                port = self.open_udp_frames()
         # the server sends the frames to this port at our address
         outbound = []
         outbound.append(message(CMSG_UDP_PORT, port))
@@ -582,16 +609,117 @@ class Playfield:
             outbound.append(message(CMSG_PING))
         self.transport.sendall_tcp(b''.join(outbound))
 
+    def open_udp_frames(self, sock=None):
+        """The UDP socket of the frames: 'sock', or a new one.  Return its
+        port."""
+        peer = None
+        if self.udp_token:
+            peer = self.transport.getpeername()[0], self.udp_token[0]
+        if sock is not None:
+            _, port = self.transport.bind_udp(sock=sock, peer=peer)
+        else:
+            _, port = self.transport.bind_udp(
+                PORTS.get('CLIENT', INADDR_ANY), peer=peer)
+        self.udpsock = self.transport.udpsock
+        # Send datagrams to the server: our NAT then lets in what comes
+        # from there.  A server that gave us a token learns from where
+        # they came, and sends the frames there.
+        self.udp_punch_next = 0.0
+        self.udp_punch_until = time.monotonic() + 5.0
+        self.udp_punch()
+        self.iwtd.append(self.udpsock)
+        self.initial_iwtd.append(self.udpsock)
+        return port
+
+    def fall_back_to_tcp(self, why):
+        print("Note: routing UDP traffic over TCP", end=' ')
+        print("(%s)" % why)
+        self.start_udp_over_tcp()
+        self.transport.sendall_tcp(message(CMSG_UDP_PORT, MSG_INLINE_FRAME))
+        self.udp_retry_at = time.monotonic() + UDP_RETRY_DELAY
+
+    def start_udp_trial(self):
+        self.udp_retry_at = None
+        if self.server_proto < 4 or not self.udp_token:
+            return          # an older server: TCP until the end
+        s = socket(AF_INET, SOCK_DGRAM)
+        try:
+            s.bind(('', PORTS.get('CLIENT', INADDR_ANY)))
+        except error:
+            s.close()       # e.g. the fixed port taken meanwhile
+            self.udp_retry_at = time.monotonic() + UDP_RETRY_DELAY
+            return
+        s.setblocking(0)
+        self.trialsock = s
+        self.trialbytes = 0
+        self.trial_punch_next = 0.0
+        self.trial_punch()
+        self.iwtd.append(s)
+        self.initial_iwtd.append(s)
+        self.transport.sendall_tcp(message(CMSG_UDP_TRIAL,
+                                           s.getsockname()[1]))
+
+    def trial_punch(self):
+        # the token to the server's game port, 4 times a second: our NAT
+        # lets in what comes from there, and the server learns where
+        t = time.monotonic()
+        if t >= self.trial_punch_next:
+            try:
+                self.trialsock.sendto(
+                    datagram(message(DMSG_TOKEN, self.udp_token[1])),
+                    (self.transport.getpeername()[0], self.udp_token[0]))
+            except error:
+                pass
+            self.trial_punch_next = t + 0.25
+            self.animdelay = min(self.animdelay, 0.25)
+
+    def read_trial(self):
+        while True:
+            try:
+                data = self.trialsock.recv(65535)
+            except error as e:
+                if e.errno in UDP_ERROR_REPORTS:
+                    continue    # an error report (ICMP, Windows)
+                return          # nothing more there, or not readable
+            self.trialbytes += len(data)
+
+    def msg_udp_trial(self, sent, *rest):
+        s = self.trialsock
+        if s is None:
+            return
+        self.trialsock = None
+        for lst in (self.iwtd, self.initial_iwtd):
+            if s in lst:
+                lst.remove(s)
+        if sent > 0 and self.trialbytes >= sent * UDP_RECOVERED_RATIO:
+            # the frames over UDP again, to the socket of the trial; the
+            # pings tell again if too much is lost
+            port = self.open_udp_frames(sock=s)
+            self.pending_udp_data = None
+            self.udpwindow = []         # see msg_ping()
+            self.udppings = 0
+            self.udpsock_low = 0
+            # the server compresses them anew (see dynamic_decompress())
+            self.dyndecompress = [[None, None, None, None] for i in range(8)]
+            self.dynnorepeat = None
+            self.transport.sendall_tcp(message(CMSG_UDP_PORT, port))
+        else:
+            s.close()
+            self.udp_retry_at = time.monotonic() + UDP_RETRY_DELAY
+
     def udp_punch(self):
         # several times a second until the first frame comes (a datagram
         # can be lost), then now and then: some NATs forget the way in
         # if nothing goes out
-        t = time.time()
+        t = time.monotonic()
         if self.udpsock is None or t < self.udp_punch_next:
             return
+        if self.udp_token:
+            data = datagram(message(DMSG_TOKEN, self.udp_token[1]))
+        else:
+            data = b'.'         # an older server, without tokens
         try:
-            self.transport.send_udp(datagram(message(DMSG_TOKEN,
-                                                     self.udp_token[1])))
+            self.transport.send_udp(data)
         except error:
             pass
         if t < self.udp_punch_until and not self.udpbytecounter:
@@ -602,6 +730,9 @@ class Playfield:
 
     def msg_udp_token(self, port, token, *rest):
         self.udp_token = port, token
+
+    def msg_hello(self, version, *rest):
+        self.server_proto = version
 
     def udp_control(self, data):
         # none known yet: the types this client does not know are ignored
@@ -616,19 +747,13 @@ class Playfield:
         self.pending_udp_data = b''
         self.udp_over_tcp_decompress = caching.stream_inflater()
         self.udpsock_low = None
-        for name in ('udpsock', 'udpsock2'):
-            sock = getattr(self, name)
-            if sock is not None:
-                try:
-                    self.iwtd.remove(sock)
-                except ValueError:
-                    pass
-                try:
-                    self.initial_iwtd.remove(sock)
-                except ValueError:
-                    pass
-                sock.close()
-                setattr(self, name, None)
+        sock = self.udpsock
+        if sock is not None:
+            for lst in (self.iwtd, self.initial_iwtd):
+                if sock in lst:
+                    lst.remove(sock)
+            sock.close()
+            self.udpsock = None
         self.transport.close_udp()
 
     def udp_over_udp_decoder(self, udpdata):
@@ -640,7 +765,7 @@ class Playfield:
     def processkeys(self):
         keyevents = self.dpy.keyevents()
         if keyevents:
-            now = time.time()
+            now = time.monotonic()
             pending = {}
             for keysym, event in keyevents:
                 pending[keysym] = event
@@ -669,7 +794,7 @@ class Playfield:
                         self.transport.sendall_tcp(message(CMSG_REMOVE_PLAYER, clic_id))
                     else:
                         self.keydefinition = clic_id, {}
-        if self.taskbartimeout is not None and time.time() > self.taskbartimeout:
+        if self.taskbartimeout is not None and time.monotonic() > self.taskbartimeout:
             self.settaskbar(0)
 
     def settaskbar(self, nmode):
@@ -679,7 +804,7 @@ class Playfield:
                                 'l' not in list(self.playing.values()) or
                                 (self.keydefinition is not None))
             if nmode:
-                self.taskbartimeout = time.time() + 5.0
+                self.taskbartimeout = time.monotonic() + 5.0
             if hasattr(self.dpy, 'settaskbar'):
                 self.dpy.settaskbar(self.taskbarmode)
 
@@ -720,31 +845,8 @@ class Playfield:
             if pid == id:
                 del self.keycodes[key]
 
-    def msg_broadcast_port(self, port):
-        if self.pending_udp_data is not None:
-            return
-        if self.udpsock2 is not None:
-            try:
-                self.iwtd.remove(self.udpsock2)
-            except ValueError:
-                pass
-            try:
-                self.initial_iwtd.remove(self.udpsock2)
-            except ValueError:
-                pass
-            self.udpsock2.close()
-            self.udpsock2 = None
-            self.accepted_broadcast = 0
-        try:
-            self.udpsock2 = socket(AF_INET, SOCK_DGRAM)
-            self.udpsock2.bind(('', port))
-            self.udpsock2.setsockopt(SOL_SOCKET, SO_BROADCAST, 1)
-        except error as e:
-            print("Cannot listen on the broadcast port %d" % port, str(e))
-            self.udpsock2 = None
-        else:
-            self.iwtd.append(self.udpsock2)
-            self.initial_iwtd.append(self.udpsock2)
+    def msg_broadcast_port(self, port, *rest):
+        pass    # an older server's frames by LAN broadcast: not taken
 
     def msg_def_playfield(self, width, height, backcolor=None,
                           gameident=None, *rest):
@@ -768,7 +870,7 @@ class Playfield:
             self.transport.sendall_tcp(message(CMSG_ENABLE_SOUND))
         self.iwtd = self.dpy.selectlist() + self.initial_iwtd
         self.dpy.clear()   # backcolor is ignored
-        self.painttimes = (time.time(), 0)
+        self.painttimes = (time.monotonic(), 0)
         self.transport.sendall_tcp(message(CMSG_PING))
         self.taskbarmode = 0
         self.taskbarfree = 0
@@ -898,6 +1000,11 @@ class Playfield:
                 total = (udpkbytes << 10) | rest[1]
             else:
                 total = udpkbytes << 10
+            if not self.udpwindow:
+                # the first ping since UDP was tried again: where the
+                # counts start (the server counted the TCP frames too)
+                self.udpwindow = [(total, self.udpbytecounter)]
+                return
             window = self.udpwindow
             window.append((total, self.udpbytecounter))
             self.udppings += 1
@@ -920,10 +1027,8 @@ class Playfield:
                 self.udpsock_low += 1
                 if self.udpsock_low >= 3 and self.initlevel >= 1:
                     # third time now -- that's too much
-                    print("Note: routing UDP traffic over TCP", end=' ')
-                    print("(%d%% packet loss)" % int(100*(1.0-received/sent)))
-                    self.start_udp_over_tcp()
-                    self.transport.sendall_tcp(message(CMSG_UDP_PORT, MSG_INLINE_FRAME))
+                    self.fall_back_to_tcp('%d%% packet loss'
+                                          % int(100*(1.0-received/sent)))
             else:
                 # enough packets received
                 self.udpsock_low = 0
@@ -966,6 +1071,8 @@ class Playfield:
         MSG_ZPATCH_FILE  : msg_zpatch_file,
         MSG_MD5_FILE     : msg_md5_file,
         MSG_UDP_TOKEN    : msg_udp_token,
+        MSG_HELLO        : msg_hello,
+        MSG_UDP_TRIAL    : msg_udp_trial,
 ##        MSG_LOAD_PREFIX  : msg_load_prefix,
         }
 

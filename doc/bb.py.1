@@ -47,13 +47,15 @@ autodetect servers running on the local network with UDP ping on port
 .SS Connection forming
 
 The client connects to the server over TCP.  When joining through the
-meta-server, if that fails, the server connects back to the client,
-and both try a simultaneous SYN connect; this sometimes works when
-the server and the client are behind firewalls.  When the meta-server,
-the server and the client are all recent enough, the connection can
-also go over UDP through the NATs of both sides.  The animation data then goes over UDP; if too little of
-it reaches the client, the client asks for it over the TCP connection
-instead.
+meta-server, the server also connects back to the client, and both try
+a simultaneous SYN connect; this sometimes works when the server and
+the client are behind firewalls.  If no TCP connection is made within
+3.5 seconds, the client tries a connection over UDP, which carries
+everything; when the meta-server, the server and the client are all
+recent enough, it goes through the NATs of both sides.  Over a TCP
+connection the animation data goes over UDP; if too little of it
+reaches the client, the client asks for it over the TCP connection
+instead, and tries UDP again every minute.
 
 .SH OPTIONS
 
@@ -139,15 +141,13 @@ The http server port defaults to
 Another port will be chosen if
 none was specified and
 .B 8000 
-is already in use. If the type is
-.B BROADCAST
-, sets the UDP port on the clients where the animation data is sent by
-broadcast on a local network to
-.IR N ;
-a random one in 18000-18999 by default. The server also listens to
+is already in use. The server also listens to
 .B UDP
 ping on port
 .BR 8056 .
+Another type, or a bad
+.IR N ,
+is an error.
 
 .TP
 .BI "-s " N ", --step " N

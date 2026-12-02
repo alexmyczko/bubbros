@@ -30,12 +30,20 @@ import errno, sys
 from errno import EWOULDBLOCK
 
 # Errors of a datagram socket that concern one datagram or one peer, not
-# the socket: the socket keeps working (ECONNRESET is how Windows reports
-# an ICMP "port unreachable" for an earlier datagram, to any peer).
+# the socket: the socket keeps working (ECONNRESET and ECONNREFUSED are
+# error reports, see below).
 TRANSIENT_UDP_ERRORS = set(getattr(errno, name) for name in
                            ('EWOULDBLOCK', 'EAGAIN', 'ECONNRESET',
                             'ECONNREFUSED', 'EMSGSIZE', 'ETIMEDOUT')
                            if hasattr(errno, name))
+# On reading, an error may be the report (ICMP) of an earlier datagram
+# that did not get there, on some systems (Windows): ECONNRESET for a
+# port where nothing listens, ENETRESET for a time to live that ran out,
+# and the unreachable ones.  It concerns that datagram, not the socket.
+UDP_ERROR_REPORTS = set(getattr(errno, name) for name in
+                        ('ECONNRESET', 'ECONNREFUSED', 'ENETRESET',
+                         'ENETUNREACH', 'EHOSTUNREACH')
+                        if hasattr(errno, name))
 
 UDP_BUFFER = 1 << 20
 
@@ -296,10 +304,11 @@ class UdpEndpoint:
             try:
                 data, addr = self.sock.recvfrom(65535)
             except error as e:
-                if e.errno not in TRANSIENT_UDP_ERRORS:
-                    raise
                 if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
                     return
+                if (e.errno not in TRANSIENT_UDP_ERRORS and
+                        e.errno not in UDP_ERROR_REPORTS):
+                    raise
                 continue
             if data[:1] == b'.':
                 yield data, addr
@@ -372,7 +381,10 @@ class EndpointPeer:
             try:
                 return self.endpoint.sendto(data, self.addr)
             except error as e:
-                if e.errno not in TRANSIENT_UDP_ERRORS:
+                # (an unreachable peer, for a while: the stream sends the
+                # packet again, as after a loss)
+                if (e.errno not in TRANSIENT_UDP_ERRORS and
+                        e.errno not in UDP_ERROR_REPORTS):
                     raise
                 if stream and e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
                     select([], [self.endpoint], [])
@@ -401,36 +413,6 @@ class EndpointPeer:
             del self.endpoint.peers[self.addr]
         self.inlet.close()
         self.outlet.close()
-
-
-class BroadcastTransport(Transport):
-    """Datagrams only, to everybody on the local network: the frames
-    for all the clients that asked for them with MSG_BROADCAST_PORT."""
-
-    kind = 'broadcast'
-    udp_kind = 'broadcast'
-
-    def __init__(self, port):
-        self.port = port
-        self.udpsock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-        try:
-            self.udpsock.setsockopt(_socket.SOL_SOCKET,
-                                    _socket.SO_BROADCAST, 1)
-        except error:
-            self.udpsock.close()
-            raise
-
-    def send_udp(self, data):
-        return self.udpsock.sendto(data, ('<broadcast>', self.port))
-
-    def fileno(self):
-        return self.udpsock.fileno()
-
-    def getsockname(self):
-        return ('', self.port)
-
-    def close(self):
-        self.udpsock.close()
 
 
 def gettransport(conn, **kwds):

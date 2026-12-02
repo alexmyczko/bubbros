@@ -39,6 +39,8 @@ class PipeLayer(object):
         self.out_resend = 0
         self.out_resend_skip = False
         self.in_crc, self.out_crc = initialcrcs
+        self.out_answer = False     # a packet is due as an answer
+        self.out_oldest = None      # to send before the packet
 
     def queue(self, data):
         if data:
@@ -79,8 +81,9 @@ class PipeLayer(object):
             payload = maxlength - 8
             if payload <= 0:
                 raise ValueError("encode(): buffer too small")
-        if (self.out_nextrepeattime is not None and
-            self.out_nextrepeattime <= self.cur_time):
+        repeating = (self.out_nextrepeattime is not None and
+                     self.out_nextrepeattime <= self.cur_time)
+        if repeating:
             # no ACK received so far, send a packet (possibly empty)
             if not self.out_queue:
                 payload = 0
@@ -139,6 +142,15 @@ class PipeLayer(object):
             # a pure ACK packet, no payload
             if self.out_oldpackets and flags == FLAG_REG:
                 flags = FLAG_CFRM
+            if (repeating and not self.out_answer and self.out_oldpackets
+                    and not self.out_resend):
+                # the time-out may be for the loss of the oldest packet
+                # not acknowledged: it goes again just before, as it was
+                # (a receiver that has it drops it)
+                oldest = (seqid - len(self.out_oldpackets)) & 0xFFFF
+                self.out_oldest = struct.pack(
+                    "!BBH", FLAG_REG, self.in_nextseqid & 0xFF,
+                    oldest) + self.out_oldpackets[-1]
             packetpayload = b''
         packet = struct.pack("!BBH", flags,
                              self.in_nextseqid & 0xFF,
@@ -147,6 +159,7 @@ class PipeLayer(object):
             self.out_nextrepeattime = self.cur_time + self.timeout
         else:
             self.out_nextrepeattime = None
+        self.out_answer = False
         #self.dump('OUT', packet)
         return packet
 
@@ -188,6 +201,7 @@ class PipeLayer(object):
         elif in_flags == FLAG_CFRM:
             # this is a CFRM: request for confirmation
             self.out_nextrepeattime = self.cur_time
+            self.out_answer = True
         # receive this packet's payload if it is the next in the sequence
         if in_diff == 0:
             if len(rawdata) > 8:
@@ -221,6 +235,7 @@ class PipeLayer(object):
             else:
                 self.out_flags = FLAG_NAK
             self.out_nextrepeattime = self.cur_time
+            self.out_answer = True
         return b''
 
     def bad_crc(self):
@@ -229,6 +244,7 @@ class PipeLayer(object):
         self.in_outoforder.clear()
         self.out_flags = FLAG_NAK
         self.out_nextrepeattime = self.cur_time
+        self.out_answer = True
 
     _dump_indent = 0
     def dump(self, dir, rawdata):

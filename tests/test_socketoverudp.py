@@ -41,6 +41,18 @@ def udp_pair():
 
 class TestSocketOverUdp(unittest.TestCase):
 
+    def test_close_survives_loss(self):
+        # the other side learns of the end at once, even if one copy of
+        # the shutdown packet is lost
+        a, b = udp_pair()
+        self.addCleanup(b.close)
+        closing = SocketOverUdp(DropFirst(a), (1, 2))
+        other = SocketOverUdp(b, (2, 1))
+        closing.close()
+        with self.assertRaises(socket.error) as cm:
+            other.recv()
+        self.assertIn('end-of-connexion', str(cm.exception))
+
     def test_recv_repeats_a_lost_packet(self):
         # The client sends the last packet of the handshake and then
         # waits in recv() for the server's welcome; the server answers
@@ -81,6 +93,119 @@ class TestSocketOverUdp(unittest.TestCase):
         r.start()
         r.join(10.0)
         self.assertEqual(result, [b'welcome'])
+
+    def test_random_loss_both_ways(self):
+        # 20% of the packets lost each way: all of the stream gets
+        # through, in order, both ways
+        from lossy import Lossy
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                a, b = udp_pair()
+                self.addCleanup(a.close)
+                self.addCleanup(b.close)
+                la, lb = Lossy(a, 0.2, 2 * seed), Lossy(b, 0.2, 2 * seed + 1)
+                client = SocketOverUdp(la, (1, 2))
+                server = SocketOverUdp(lb, (2, 1))
+                up = os.urandom(60000)
+                down = os.urandom(60000)
+                client.sendall(up)
+                server.sendall(down)
+                got = {client: b'', server: b''}
+                deadline = time.time() + 30
+                while (len(got[server]) < len(up) or
+                       len(got[client]) < len(down)) and \
+                        time.time() < deadline:
+                    for side in (client, server):
+                        if side.wait(0.01):
+                            got[side] += side.recv()
+                self.assertEqual(got[server], up)
+                self.assertEqual(got[client], down)
+                self.assertGreater(la.lost, 10)
+                self.assertGreater(lb.lost, 10)
+
+    def test_errors_count_as_lost_packets(self):
+        # a network gone for a while (Wi-Fi: 'unreachable' on sending)
+        # and error reports on reading, with random loss: the stream goes
+        # on, and all of it gets through
+        import errno
+        from lossy import Lossy
+        class Troubled:
+            def __init__(self, sock):
+                self.sock = sock
+                self.sends = self.recvs = self.raised = 0
+            def send(self, data, *flags):
+                self.sends += 1
+                if 10 <= self.sends < 40:       # the outage
+                    self.raised += 1
+                    raise OSError(errno.ENETUNREACH, 'Network unreachable')
+                return self.sock.send(data, *flags)
+            def recv(self, size):
+                self.recvs += 1
+                if self.recvs % 7 == 0:         # a report of an earlier one
+                    self.raised += 1
+                    raise OSError(errno.ECONNREFUSED, 'Connection refused')
+                return self.sock.recv(size)
+            def __getattr__(self, name):
+                return getattr(self.sock, name)
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                a, b = udp_pair()
+                self.addCleanup(a.close)
+                self.addCleanup(b.close)
+                ta, tb = Troubled(a), Troubled(b)
+                client = SocketOverUdp(Lossy(ta, 0.2, 2 * seed), (1, 2))
+                server = SocketOverUdp(Lossy(tb, 0.2, 2 * seed + 1), (2, 1))
+                up = os.urandom(30000)
+                down = os.urandom(30000)
+                client.sendall(up)
+                server.sendall(down)
+                got = {client: b'', server: b''}
+                deadline = time.time() + 30
+                while (len(got[server]) < len(up) or
+                       len(got[client]) < len(down)) and \
+                        time.time() < deadline:
+                    for side in (client, server):
+                        if side.wait(0.01):
+                            got[side] += side.recv()
+                self.assertEqual(got[server], up)
+                self.assertEqual(got[client], down)
+                self.assertGreater(ta.raised, 20)
+                self.assertGreater(tb.raised, 20)
+
+    def test_timeout_sends_the_oldest_again(self):
+        # on both ways out: the stream's own packets, and the frames that
+        # carry them
+        from unittest import mock
+        import pipelayer
+        for frame in (None, b'\x80frame'):
+            with self.subTest(frame=frame):
+                sent = []
+                class Sock:
+                    def send(self, data):
+                        sent.append(data)
+                    def setsockopt(self, *args):
+                        pass
+                    def fileno(self):
+                        return -1
+                clock = [100.0]
+                with mock.patch.object(socketoverudp, 'now',
+                                       lambda: clock[0]):
+                    sock = SocketOverUdp(Sock(), (1, 2))
+                    sock.sendall(b'hello')
+                    sock.flush()
+                    self.assertEqual(len(sent), 1)      # lost
+                    clock[0] += 1.0
+                    if frame is None:
+                        sock.flush()
+                    else:
+                        sock.send_video_data(frame)
+                self.assertEqual(sent[1][2:], sent[0][2:])
+                self.assertEqual(len(sent), 3)
+                if frame is None:
+                    self.assertEqual(sent[2][0], pipelayer.FLAG_CFRM)
+                    self.assertEqual(len(sent[2]), 4)
+                else:   # the frame, with the repeat after it
+                    self.assertEqual(sent[2][0], socketoverudp.SOU_MIXED_DATA)
 
     def test_buffers(self):
         # asked for; the system may give less

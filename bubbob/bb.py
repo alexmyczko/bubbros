@@ -245,10 +245,6 @@ def parse_cmdline(argv):
         print('  --port LISTEN=#      tcp and udp, the game server (default: chosen by the', file=sys.stderr)
         print('                         system)', file=sys.stderr)
         print('  --port HTTP=#        tcp, the http server (default: 8000 or next free one)', file=sys.stderr)
-        print('  --port BROADCAST=#   udp, the port on the clients where the frames are sent', file=sys.stderr)
-        print('                         by broadcast on a local network (default: random', file=sys.stderr)
-        print('                         in 18000-18999)', file=sys.stderr)
-        print('                         (default: chosen by the system)', file=sys.stderr)
         print('  -h   --help          display this text', file=sys.stderr)
         #print >> sys.stderr, '  -rxxx record the game in file xxx'
         sys.exit(1)
@@ -305,10 +301,14 @@ def parse_cmdline(argv):
         elif key == '--debug':
             BubBobGame.Debug = 1
         elif key == '--port':
-            portname, portvalue = value.split('=')
-            portvalue = int(portvalue)
+            portname, _, portvalue = value.partition('=')
+            if portname not in ('LISTEN', 'HTTP', 'PING'):
+                sys.exit('bb.py: unknown port type in --port %s (LISTEN '
+                         'or HTTP)' % value)
+            if not portvalue.isdigit() or not 0 < int(portvalue) < 65536:
+                sys.exit('bb.py: bad port number in --port %s' % value)
             import msgstruct
-            msgstruct.PORTS[portname] = portvalue
+            msgstruct.PORTS[portname] = int(portvalue)
         elif key == '--makeimages':
             import images
             sys.exit(0)

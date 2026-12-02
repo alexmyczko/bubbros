@@ -125,6 +125,32 @@ class Access(SavedPages):
                      'home.png'):
             self.assertTrue(ms.httpserver.is_public(path), path)
 
+    def test_local_games(self):
+        # the list of local games shows the fields of a ping answer that
+        # it knows, and leaves out those of later versions
+        sys.path.insert(0, os.path.join(ROOT, 'http2'))
+        self.addCleanup(sys.path.remove, os.path.join(ROOT, 'http2'))
+        import httppages
+        pages = httppages.PageServer(None)
+        pages.registerpages()
+        from unittest import mock
+        found = {('10.0.0.5', 8000): ('Bub:Levels:8080:meta m.example 8055:'
+                                      'future field', 0.012)}
+        patch = mock.patch.object(httppages.hostchooser, 'find_servers',
+                                  lambda: dict(found))
+        patch.start()
+        self.addCleanup(patch.stop)
+        port = self.httpd.server_address[1]
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request('GET', '/%s/' % pages.seed)
+        body = conn.getresponse().read().decode('utf-8', 'replace')
+        self.assertIn('playing <strong>Bub</strong>', body)
+        self.assertIn('Levels', body)
+        self.assertIn('through the meta-server m.example:8055', body)
+        self.assertIn('meta=m.example:8055', body)
+        self.assertNotIn('future field', body)
+
     def test_control_page_is_local(self):
         sys.path.insert(0, os.path.join(ROOT, 'http2'))
         self.addCleanup(sys.path.remove, os.path.join(ROOT, 'http2'))

@@ -176,8 +176,20 @@ def show(server, found=found):
         httpport = infolst.pop(2)     # sent by another computer:
         if not httpport.isdigit():    # a number, or nothing
             httpport = 'off'
-    print('<a href="join.html?host=%s&port=%d&httpport=%s&time=%s">' % (
-        addr[0], addr[1], httpport, tim))
+    # a game that a client here joined through a meta-server: joined
+    # through it too (the fields of later versions are left out)
+    meta = ''
+    known = infolst[:2]     # the description and the extra info
+    for item in infolst[2:]:
+        words = item.split()
+        if len(words) == 3 and words[0] == 'meta' and words[2].isdigit():
+            meta = '&meta=%s:%s' % (urllib.parse.quote(words[1], safe=''),
+                                     words[2])
+            known.append('through the meta-server %s:%s' % tuple(words[1:]))
+            break
+    infolst = known
+    print('<a href="join.html?host=%s&port=%d&httpport=%s%s&time=%s">' % (
+        addr[0], addr[1], httpport, meta, tim))
     host, port = addr
     #host = socket.gethostbyaddr(host)[0]
     if ping is not None:

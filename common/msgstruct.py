@@ -12,7 +12,8 @@ except ImportError:
 
 
 MSG_WELCOME = b"Welcome to gamesrv.py(3) !\n"
-MSG_BROADCAST_PORT= b"*"
+MSG_BROADCAST_PORT= b"*"   # an older server's LAN broadcast port, and an
+                           # older client's CMSG_UDP_PORT to take it
 MSG_DEF_PLAYFIELD = b"p"
 MSG_DEF_KEY       = b"k"
 MSG_DEF_ICON      = b"r"
@@ -31,9 +32,21 @@ MSG_PATCH_FILE    = MSG_DEF_MUSIC
 MSG_ZPATCH_FILE   = b"P"
 MSG_MD5_FILE      = b"M"
 MSG_UDP_TOKEN     = b"u"   # port, token: send DMSG_TOKEN to this port
+MSG_HELLO         = b"v"   # the server's PROTOCOL_VERSION, to a client of
+                           # 4 and up
+MSG_UDP_TRIAL     = b"t"   # bytes sent over UDP in the trial (4 and up)
 MSG_RECORDED      = b"\x00"
 
-CMSG_PROTO_VERSION= b"v"   # 4: understands MSG_UDP_TOKEN
+# The protocol version of this code.  Each side says its own, in fields
+# that older ones ignore: the client to the server (CMSG_HELLO,
+# answered with MSG_HELLO) and in its requests through the
+# meta-server; the server in its listing ('protocol'); the meta-server
+# in its RMSG_UDP_ADDR.  4: MSG_UDP_TOKEN, the meta-server's
+# introductions (RMSG_PUNCH_PROBE), the join's secret in the client's
+# requests and in CMSG_HELLO, and the UDP trial (CMSG_UDP_TRIAL).
+PROTOCOL_VERSION  = 4
+
+CMSG_HELLO        = b"v"   # the client's PROTOCOL_VERSION[, join secret]
 CMSG_KEY          = b"k"
 CMSG_ADD_PLAYER   = b"+"
 CMSG_REMOVE_PLAYER= b"-"
@@ -44,8 +57,7 @@ CMSG_PING         = b"g"
 CMSG_PONG         = b"G"
 CMSG_DATA_REQUEST = b"M"
 CMSG_PLAYER_NAME  = b"n"
-
-BROADCAST_MESSAGE = b"game!"   # less than 6 bytes
+CMSG_UDP_TRIAL    = b"T"   # port: frames over UDP too, a while (4 and up)
 
 # Control datagrams, over UDP: b'.' followed by messages (message()),
 # with their own type codes.  A bare b'.' only opens the sender's NAT
@@ -69,8 +81,10 @@ def message(tp, *values):
             raise TypeError("message() needs bytes, not str: %r" % (v,))
         elif 0 <= v < 256:
             typecodes.append('B')
-        else:
+        elif -0x80000000 <= v < 0x80000000:
             typecodes.append('l')
+        else:
+            typecodes.append('q')   # each message says its types: v1 reads it
     typecodes = ''.join(typecodes).encode('ascii')
     assert len(typecodes) < 256
     return pack(("!B%dsc" % len(typecodes)) + typecodes.decode('ascii'),

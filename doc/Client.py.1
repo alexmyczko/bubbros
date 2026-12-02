@@ -31,6 +31,8 @@ multi-platform.
 .I host
 Search for a game on the given machine, and connect to one if found. 
 If this is not defined, search for servers on the local network.
+A client that plays answers for its game too: if it joined through a
+meta-server, the game is joined through that meta-server.
 
 .TP
 .IB host : port
@@ -125,6 +127,12 @@ from the table, and run again
 .BR host:port .
 
 .TP
+\fB--metaserver=\fIhost\fR[\fB:\fIport\fR[\fB:\fIhttpport\fR]]
+As
+.BR -m ,
+with this meta-server instead of the one that is set.
+
+.TP
 .B --music=no
 Disable the background music.
 
@@ -135,8 +143,9 @@ In conjunction with the
 option, force a specific
 .I port
 on which to listen for an incoming TCP connexion from the
-remote server.  This is only used if a direct connexion to
-the server fails.  A random port number is picked by default.
+remote server, which the client asks for along with a direct
+connexion to the server.  A random port number is picked by
+default.
 This option is useful if you are behind a firewall but can
 let TCP connexions on specific ports reach you.
 
@@ -150,7 +159,10 @@ can let UDP traffic on a given
 .I port
 pass through.  This is optional: animation data is routed
 over the TCP link if it does not appear to reach the client.
-A random port number is picked by default.
+A random port number is picked by default.  The client does not
+start if the
+.I port
+is taken.
 
 .TP
 .BI "-s " DRIVER ", --sound=" DRIVER

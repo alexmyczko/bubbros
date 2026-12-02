@@ -53,10 +53,16 @@ class PageServer:
         data = self.loadoptionfile()
         self.globaloptions = Options(data.get('*', {}))
         self.localoptions  = Options(data.get(self.localhost, {}))
+        if self.localoptions.datachannel == 'ucp':
+            self.localoptions.datachannel = 'udp'   # as an older page saved it
         # bb.py --port NAME=#: these win over the saved options
         import msgstruct
         self.cmdlineports = dict(msgstruct.PORTS)
-        self.reloadports()
+        try:
+            self.reloadports()
+        except HTTPRequestError as e:
+            # said again on the page when a game starts
+            print('Options page: %s (not used)' % e, file=sys.stderr)
         #self.inetserverlist = None
         #self.inetservers = {}
         #self.has_been_published = 0
@@ -186,17 +192,21 @@ class PageServer:
             print("! Cannot save config file: " + str(e), file=sys.stderr)
 
     def reloadports(self):
+        # the game server's ports of the Options page (the others are the
+        # client's, see buildclientoptions())
         import msgstruct
         msgstruct.PORTS.clear()
-        for key, value in list(self.localoptions.dict().items()):
-            if key.startswith('port_'):
-                key = key[5:]
-                try:
-                    value = int(value)
-                except:
-                    continue
-                msgstruct.PORTS[key] = value
+        bad = None
+        for key, what in (('LISTEN', 'game server'), ('HTTP', 'HTTP server')):
+            value = getattr(self.localoptions, 'port_' + key)
+            if value:
+                if str(value).isdigit() and 0 < int(value) < 65536:
+                    msgstruct.PORTS[key] = int(value)
+                else:
+                    bad = "Bad %s port: %s" % (what, value)
         msgstruct.PORTS.update(self.cmdlineports)
+        if bad:
+            raise HTTPRequestError(bad)
 
     def startgame(self):
         self.reloadports()
@@ -376,7 +386,7 @@ class PageServer:
 ##        return None, url
 
     def joinloader(self, headers, host=[], port=[], httpport=[],
-                   m=[], **options):
+                   m=[], meta=[], **options):
         args = self.buildclientoptions()
         if len(host) != 1:
             raise HTTPRequestError("Which server?")
@@ -413,7 +423,13 @@ class PageServer:
             address = host
         script = os.path.join(LOCALDIR, os.pardir, 'display', 'Client.py')
         script = no_quote_worries(script)
-        if m:
+        if len(meta) == 1:
+            # a local game that its client joined through this meta-server
+            metahost, _, metaport = meta[0].partition(':')
+            if not HOST_RE.match(metahost) or not metaport.isdigit():
+                raise HTTPRequestError("Bad meta-server address.")
+            args.insert(0, '--metaserver=%s:%s' % (metahost, metaport))
+        elif m:
             args.insert(0, '-m')
         args = [script] + args + ['--', address]
         if client_running():
@@ -535,10 +551,15 @@ class PageServer:
             raise HTTPRequestError("No installed graphics or sounds drivers. See the settings page.")
         options = self.localoptions
         result = ['--cfg='+no_quote_worries(self.filename)]
-        for key, value in list(options.dict().items()):
-            if key.startswith('port_') and value:
+        # the client's own ports (the others are the server's)
+        for key, name in (('port_CLIENT', 'UDP'), ('port_BACK', 'TCP')):
+            value = getattr(options, key, None)
+            if value:
+                if not (str(value).isdigit() and 0 < int(value) < 65536):
+                    raise HTTPRequestError("Bad client %s port: %s"
+                                           % (name, value))
                 result.append('--port')
-                result.append('%s=%s' % (key[5:], value))
+                result.append('%s=%s' % (name, value))
         if options.datachannel == 'tcp': result.append('--tcp')
         if options.datachannel == 'udp': result.append('--udp')
         if options.music       == 'no':  result.append('--music=no')

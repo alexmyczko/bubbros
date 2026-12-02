@@ -236,7 +236,7 @@ if java:
       HTTP server port: <%(nameval("text", "port_HTTP", default="", mangling=0))s></p>
 
    <p>Client UDP port (sends and receives): <%(nameval("text", "port_CLIENT", default="", mangling=0))s><br>
-      <%(nameval("radio", "datachannel", "ucp", mangling=0))s>always UDP</input>
+      <%(nameval("radio", "datachannel", "udp", mangling=0))s>always UDP</input>
       <%(nameval("radio", "datachannel", "tcp", mangling=0))s>no UDP, only TCP</input>
       <%(nameval("radio", "datachannel", "auto", default="auto", mangling=0))s>Auto-detect</input><br>
       Client TCP port (metaserver-directed back-connections): <%(nameval("text", "port_BACK", default="", mangling=0))s></p>

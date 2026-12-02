@@ -30,6 +30,20 @@ def free_port(kind=socket.SOCK_STREAM):
     return port
 
 
+def meta_port():
+    # a port free for TCP and for UDP: the meta-server takes both
+    while True:
+        port = free_port()
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            u.bind(('', port))
+        except OSError:
+            continue
+        finally:
+            u.close()
+        return port
+
+
 def closed_by_server(s, timeout=5):
     """True if the server closes s within timeout (reading what it sends)."""
     s.settimeout(timeout)
@@ -56,8 +70,8 @@ class MetaServerRobustness(unittest.TestCase):
         ms.SEND_TIMEOUT = 0.5
         ms.IDLE_TIMEOUT = 1.0
         ms.SWEEP_INTERVAL = 0.2
-        cls.port, cls.http = free_port(), free_port()
-        ms.metaserver = ms.MetaServer(cls.port, free_port(socket.SOCK_DGRAM))
+        cls.port, cls.http = meta_port(), free_port()
+        ms.metaserver = ms.MetaServer(cls.port)
         ms.openhttpsocket(cls.http)
         threading.Thread(target=ms.mainloop, daemon=True).start()
 
@@ -89,6 +103,10 @@ class MetaServerRobustness(unittest.TestCase):
         g.sendall(message(MMSG_INFO, encodedict(info)) + message(MMSG_START, port))
         time.sleep(0.3)
         return g
+
+    def test_udp_on_the_tcp_port(self):
+        # clients send their UDP there, with no way to learn another
+        self.assertEqual(self.ms.metaserver.udpport, self.port)
 
     def test_page_escapes_what_peers_send(self):
         self.register({'desc': b'Escaping test',
@@ -158,6 +176,21 @@ class MetaServerRobustness(unittest.TestCase):
         s.sendall(message(MMSG_TRACEBACK, b'one more'))
         time.sleep(0.5)
         self.assertFalse(os.path.exists(name))
+
+
+
+class Arguments(unittest.TestCase):
+
+    def test_bad_port_number(self):
+        import subprocess
+        for args in (['--port', 'x'], ['--http', '70000'], ['--port', '0']):
+            p = subprocess.run([sys.executable,
+                                os.path.join(ROOT, 'metaserver',
+                                             'metaserver.py')] + args,
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 1, args)
+            self.assertNotIn('Traceback', p.stderr)
+            self.assertIn('bad port number', p.stderr)
 
 
 if __name__ == '__main__':
