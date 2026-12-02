@@ -937,27 +937,27 @@ def game_over():
 def game_reset():
     import time
     from player import BubPlayer
-    t1 = time.time()
+    t1 = time.monotonic()
     while 1:
         yield 0
         if BubPlayer.LimitTime and BubPlayer.LimitTime >= 1.0:
             # someone else ticking the clock, try again later
             return
-        if abs(time.time() - t1) > 2.0:
+        if abs(time.monotonic() - t1) > 2.0:
             break
     # anyone playing ?
     if not gamesrv.game.End:
         return  # yes -> cancel game_reset()
     # let's tick the clock !
     tc = TimeCounter(60.9, blink=1)   # 1:00
-    t1 = time.time()
+    t1 = time.monotonic()
     while tc.time:
         yield 0
         # anyone playing now ?
         if not gamesrv.game.End:
             tc.restore()
             return  # yes -> cancel game_reset()
-        t = time.time()  # use real time
+        t = time.monotonic()  # use real time
         deltat = (t-t1)/FRAME_TIME
         if deltat < 1.0:
             deltat = 1.0

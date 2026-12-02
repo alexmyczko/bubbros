@@ -544,6 +544,22 @@ class GameSockets(unittest.TestCase):
         self.assertNotIn('Traceback', p.stderr)
 
 
+class FrameClock(unittest.TestCase):
+
+    def test_clock_set_back(self):
+        # the system's clock set back an hour: the next frame is still
+        # due within a frame's time, not an hour later
+        game = gamesrv.Game.__new__(gamesrv.Game)
+        game.pendingclients = []
+        game.FnFrame = lambda: 0.04
+        game.sendudpdata = lambda: None
+        game.nextframe = 0.0         # long due: set to the clock
+        self.assertLessEqual(game.mainstep(), 0.04)
+        back = time.time() - 3600
+        with mock.patch.object(gamesrv, 'time', lambda: back):
+            self.assertLessEqual(game.mainstep(), 0.04)
+
+
 class FakeTransport(Transport):
     """Records what the game server sends."""
     kind = 'fake'
@@ -621,7 +637,7 @@ class GameServerClient(unittest.TestCase):
         self.addCleanup(restore)
         gamesrv.game = FakeGame()
         gamesrv.bitmaps.clear()
-        gamesrv.NOW = time.time()
+        gamesrv.NOW = time.monotonic()
         self.t = FakeTransport()
         self.c = gamesrv.Client(self.t, ('fake', 1))
         self.addCleanup(lambda: self.c.transport and self.c.disconnect())

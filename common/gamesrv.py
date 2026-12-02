@@ -464,7 +464,7 @@ class Client:
     else:
       self.msgl.append(game.deffieldmsg())
     #self.activity = time()
-    self.last_ping = time()
+    self.last_ping = monotonic()
     self.ping_delay = 0.6
     for c in clients:
       for id in list(c.players.keys()):
@@ -795,7 +795,7 @@ then use the following address:
 
   def startmusic(self):
     if self.has_music:
-      self.musicstreamer = time()
+      self.musicstreamer = monotonic()
       for cde in currentmusics[1:]:
         if cde not in self.musicpos:
           msgl, self.musicpos[cde] = music_by_id[cde].initialsend(self)
@@ -1258,7 +1258,7 @@ class Game:
     stdlog.timestamps()
     s = opentcpsocket()
     self.address = HOSTNAME, socketports[s]
-    self.nextframe = time()
+    self.nextframe = monotonic()
     clearsprites()
     game = self
     if recording:
@@ -1305,12 +1305,12 @@ class Game:
     global NOW
     if self.pendingclients:
       self.newclient(*self.pendingclients.pop())
-    NOW = time()
+    NOW = monotonic()   # a clock that does not jump: frames, pings, music
     delay = self.nextframe - NOW
     if delay<=0.0:
       self.nextframe += self.FnFrame()
       self.sendudpdata()
-      NOW = time()
+      NOW = monotonic()
       delay = self.nextframe - NOW
       if delay<0.0:
         self.nextframe = NOW
@@ -1429,8 +1429,8 @@ def mainloop():
         elif clients or getattr(game, 'autoreset', 0):
           servertimeout = None
         elif servertimeout is None:
-          servertimeout = time() + SERVER_TIMEOUT
-        elif time() > servertimeout:
+          servertimeout = monotonic() + SERVER_TIMEOUT
+        elif monotonic() > servertimeout:
           raise SystemExit("No more server activity, timing out.")
       except KeyboardInterrupt:
         if game is None or not game.FnExcHandler(1):
@@ -1504,11 +1504,11 @@ else:
         import gzip, atexit
         self.f = gzip.open(self.filename, 'wb')
         atexit.register(self.f.close)
-        self.recnext = time() + self.sampling
+        self.recnext = monotonic() + self.sampling
 
     def udpdata(self, udpdata):
       if self.f:
-        now = time()
+        now = monotonic()
         if now >= self.recnext:
           while now >= self.recnext:
             self.recnext += self.sampling
