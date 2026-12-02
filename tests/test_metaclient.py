@@ -1441,6 +1441,21 @@ class JoinOver(unittest.TestCase):
                 pass
         self.assertNotIn(addr, srv.udpjoins)
 
+    def test_backconnect_port_taken(self):
+        # a fixed back-connect port that is taken: no request, no
+        # exception, and the other ways go on
+        taken = socket.socket()
+        self.addCleanup(taken.close)
+        taken.bind(('', 0))
+        taken.listen(1)
+        port = taken.getsockname()[1]
+        cli = metaclient.MetaClientCli('127.0.0.1:1', port, ('127.0.0.1', 1))
+        sent = []
+        cli.routemsg = lambda *args: sent.append(args)
+        cli.say = lambda line: None
+        cli.try_backconnect()
+        self.assertEqual(sent, [])
+
     def test_named_requests(self):
         # each request of a join carries the same secret: the back-connect
         # and the simultaneous SYN; the stream over UDP's has it already

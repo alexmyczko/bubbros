@@ -127,12 +127,19 @@ class Endpoint(unittest.TestCase):
     """The server's one UDP socket (UdpEndpoint), on the game's port."""
 
     def setUp(self):
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.bind(('127.0.0.1', 0))
+        # a port free for both (one free for TCP may be taken for UDP)
+        while True:
+            self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.listener.bind(('127.0.0.1', 0))
+            self.port = self.listener.getsockname()[1]
+            try:
+                self.endpoint = transport.UdpEndpoint(self.port)
+            except OSError:
+                self.listener.close()
+                continue
+            break
         self.listener.listen(4)
         self.addCleanup(self.listener.close)
-        self.port = self.listener.getsockname()[1]
-        self.endpoint = transport.UdpEndpoint(self.port)
         self.addCleanup(self.endpoint.close)
 
     def connect(self):
@@ -448,19 +455,93 @@ class GameSockets(unittest.TestCase):
         self.addCleanup(u.close)
         self.assertEqual(s.getsockname()[1], u.getsockname()[1])
 
-    def test_udp_port_taken(self):
-        # a fixed port: the game still runs, without its UdpEndpoint
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        probe.bind(('', 0))
-        port = probe.getsockname()[1]
-        probe.close()
+    def free_port(self):
+        # a number free for both (one free for TCP may be taken for UDP)
+        while True:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(('', 0))
+            port = probe.getsockname()[1]
+            probe.close()
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.bind(('', port))
+            except OSError:
+                continue
+            finally:
+                probe.close()
+            return port
+
+    def test_fixed_udp_port_taken(self):
+        # a fixed port must be free for both: the server stops, and
+        # leaves the TCP port free
+        port = self.free_port()
         taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         taken.bind(('', port))
         self.addCleanup(taken.close)
-        s, u = gamesrv.opengamesockets(port)
+        with self.assertRaisesRegex(OSError, 'game port %d for UDP' % port):
+            gamesrv.opengamesockets(port)
+        again = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(again.close)
+        again.bind(('', port))
+
+    def test_fixed_tcp_port_taken(self):
+        taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        taken.bind(('', 0))
+        taken.listen(1)
+        self.addCleanup(taken.close)
+        port = taken.getsockname()[1]
+        with self.assertRaisesRegex(OSError, 'game port %d for TCP' % port):
+            gamesrv.opengamesockets(port)
+
+    def test_number_taken_for_udp(self):
+        # the next number free for both is taken
+        real = gamesrv.UdpEndpoint
+        failed = []
+        def endpoint(port):
+            if len(failed) < 2:
+                failed.append(port)
+                raise OSError(errno.EADDRINUSE, 'taken')
+            return real(port)
+        with mock.patch.object(gamesrv, 'UdpEndpoint', endpoint):
+            s, u = gamesrv.opengamesockets(0)
+        self.addCleanup(s.close)
+        self.addCleanup(u.close)
+        self.assertEqual(len(failed), 2)
+        self.assertEqual(s.getsockname()[1], u.getsockname()[1])
+        for port in failed:     # the TCP sockets of the tries are closed
+            again = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(again.close)
+            again.bind(('', port))
+
+    def test_no_number_free_for_both(self):
+        # the game runs, without its UDP port
+        def endpoint(port):
+            raise OSError(errno.EADDRINUSE, 'taken')
+        with mock.patch.object(gamesrv, 'UdpEndpoint', endpoint), \
+             mock.patch('sys.stderr'):
+            s, u = gamesrv.opengamesockets(0)
         self.addCleanup(s.close)
         self.assertIsNone(u)
-        self.assertEqual(s.getsockname()[1], port)
+
+    def test_server_stops(self):
+        # bb.py with a fixed port that is taken: one line, exit status 1
+        import subprocess
+        port = self.free_port()
+        taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        taken.bind(('', port))
+        self.addCleanup(taken.close)
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            os.pardir)
+        p = subprocess.run([sys.executable,
+                            os.path.join(root, 'bubbob', 'bb.py'),
+                            '--port', 'LISTEN=%d' % port,
+                            os.path.join(root, 'bubbob', 'levels',
+                                         'Levels.bin')],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('bb.py: cannot open the game port %d for UDP' % port,
+                      p.stderr)
+        self.assertNotIn('Traceback', p.stderr)
 
 
 class FakeTransport(Transport):

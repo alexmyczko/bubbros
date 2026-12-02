@@ -232,7 +232,10 @@ class PageServer:
             kwds['autoreset'] = options.autoreset.startswith('y')
         if options.metapublish is not None:
             kwds['metaserver'] = options.metapublish.startswith('y')
-        self.Game(options.file, **kwds)
+        try:
+            self.Game(options.file, **kwds)
+        except socket.error as e:      # e.g. a fixed port that is taken
+            raise HTTPRequestError(str(e))
 
     ### loaders ###
 

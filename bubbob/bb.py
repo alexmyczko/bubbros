@@ -242,8 +242,8 @@ def parse_cmdline(argv):
         print('  -i   --infinite      restart the server at the end of the game', file=sys.stderr)
         print('       --debug         Ctrl-C during a game opens pdb, then restarts the board', file=sys.stderr)
         print('                         (without it, Ctrl-C stops the server)', file=sys.stderr)
-        print('  --port LISTEN=#      tcp and udp, the game server (default: chosen by the', file=sys.stderr)
-        print('                         system)', file=sys.stderr)
+        print('  --port LISTEN=#      tcp and udp, the game server, both must be free', file=sys.stderr)
+        print('                         (default: chosen by the system)', file=sys.stderr)
         print('  --port HTTP=#        tcp, the http server (default: 8000 or next free one)', file=sys.stderr)
         print('  -h   --help          display this text', file=sys.stderr)
         #print >> sys.stderr, '  -rxxx record the game in file xxx'
@@ -320,7 +320,11 @@ def parse_cmdline(argv):
             sys.exit(1)
         levelfile = os.path.abspath(args[0])
         os.chdir(LOCALDIR)
-        BubBobGame(levelfile, **options)
+        try:
+            BubBobGame(levelfile, **options)
+        except OSError as e:    # e.g. a fixed port that is taken
+            print('bb.py: %s' % e, file=sys.stderr)
+            sys.exit(1)
     else:
         if options:
             print('bb.py: command-line options ignored', file=sys.stderr)

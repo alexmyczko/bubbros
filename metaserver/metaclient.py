@@ -1020,8 +1020,15 @@ class MetaClientCli:
 
     def try_backconnect(self):
         s1 = socket(AF_INET, SOCK_STREAM)
-        s1.bind(('', self.backconnectport or INADDR_ANY))
-        s1.listen(1)
+        try:
+            s1.bind(('', self.backconnectport or INADDR_ANY))
+            s1.listen(1)
+        except error as e:
+            # e.g. a fixed port that is taken: the other ways go on
+            s1.close()
+            self.say('cannot listen for the TCP back-connect on port %d: %s'
+                     % (self.backconnectport or INADDR_ANY, e))
+            return
         _, port = s1.getsockname()
         self.routemsg(RMSG_CONNECT, port, self.secret)
         self.say('waiting for a TCP back-connect to port %d' % port)

@@ -1112,31 +1112,45 @@ def removesocket(role, socket=None):
 
 def opengamesockets(port):
   """The game's TCP socket, and its UDP socket (UdpEndpoint) on the same
-  port number, or None if that one is taken."""
+  port number.  A fixed 'port' must be free for both, else this raises
+  error.  Otherwise the first number found free for both; if none is,
+  any TCP port, and None for the UDP socket."""
   if port != INADDR_ANY:
-    tries = [port]
-  else:
-    tries = [INADDR_ANY] * 5 + random.sample(range(8000, 12000), 10)
-  for port in tries:
+    s = socket(AF_INET, SOCK_STREAM)
+    try:
+      s.bind(('', port))
+      s.listen(1)
+    except error as e:
+      s.close()
+      raise error("cannot open the game port %d for TCP: %s" % (port, e))
+    try:
+      return s, UdpEndpoint(port)
+    except error as e:
+      s.close()
+      raise error("cannot open the game port %d for UDP: %s" % (port, e))
+  for port in [INADDR_ANY] * 5 + random.sample(range(8000, 12000), 10):
     s = socket(AF_INET, SOCK_STREAM)
     try:
       s.bind(('', port))
       s.listen(1)
     except error:
       s.close()
-      if len(tries) == 1:
-        raise
       continue
     try:
-      u = UdpEndpoint(s.getsockname()[1])
-    except error as e:
-      if port == INADDR_ANY or port != tries[-1]:
-        s.close()       # try another port number, free for both
-        continue
-      print("Cannot open the UDP port %d: %s" % (port, e), file=sys.stderr)
-      u = None
-    return s, u
-  raise error("server cannot find a free TCP socket port")
+      return s, UdpEndpoint(s.getsockname()[1])
+    except error:
+      s.close()         # try another port number, free for both
+  # the frames then go from a socket per client, as in v1
+  s = socket(AF_INET, SOCK_STREAM)
+  try:
+    s.bind(('', INADDR_ANY))
+    s.listen(1)
+  except error as e:
+    s.close()
+    raise error("server cannot find a free TCP socket port: %s" % e)
+  print("no port number free for both TCP and UDP: the game runs without"
+        " its UDP port", file=sys.stderr)
+  return s, None
 
 def opentcpsocket(port=None):
   port = port or PORTS.get('LISTEN', INADDR_ANY)

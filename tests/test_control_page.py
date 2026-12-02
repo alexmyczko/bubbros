@@ -116,6 +116,19 @@ class Launch(unittest.TestCase):
         self.assertRaises(HTTPRequestError, httppages.PageServer.startgame,
                           pages)
 
+    def test_game_port_taken(self):
+        # the page says why the game cannot start (see opengamesockets())
+        class Game:
+            def FnListBoards():
+                return [('Levels', 'levels/Levels.bin')]
+            FnListBoards = staticmethod(FnListBoards)
+            def __init__(self, *args, **kwds):
+                raise OSError('cannot open the game port 8001 for UDP')
+        pages = FakePages({'file': 'levels/Levels.bin'})
+        pages.Game = Game
+        with self.assertRaisesRegex(HTTPRequestError, 'game port 8001'):
+            httppages.PageServer.startgame(pages)
+
 
 class OneWindow(unittest.TestCase):
 
