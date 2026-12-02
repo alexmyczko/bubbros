@@ -208,8 +208,19 @@ class Connexion(MessageSocket):
                                for k in ('time', 'icon', 'iconformat'))
         self.serverinfo.update(info)
 
-    def msg_startserver(self, port, *rest):
+    def msg_startserver(self, port, version=None, *rest):
+        # A server of 4 and up says its protocol version and gets an
+        # answer, then sends its MMSG_INFO if it goes on, or closes the
+        # connection.  An older one sends its MMSG_INFO first and gets no
+        # answer.
         serverkey = '%s:%d' % (self.addr[0], port)
+        if isinstance(version, int):
+            if (serverkey not in metaserver.ServersDict and
+                    len(metaserver.ServersDict) >= MAX_SERVERS):
+                self.sendmsg(message(RMSG_START, START_UNAVAILABLE,
+                                     PROTOCOL_VERSION))
+                return
+            self.sendmsg(message(RMSG_START, START_OK, PROTOCOL_VERSION))
         if self.serverkey and self.serverkey != serverkey:
             metaserver.unpublish(self)
         self.serverkey = serverkey
@@ -219,7 +230,8 @@ class Connexion(MessageSocket):
         metaserver.unpublish(self)
 
     def msg_list(self, *rest):
-        self.s.sendall(message(RMSG_LIST, metaserver.makelist()))
+        self.s.sendall(message(RMSG_LIST, metaserver.makelist(),
+                               PROTOCOL_VERSION))
 
     def msg_route(self, targetkey, *rest):
         key = targetkey.decode('utf-8', 'replace')
@@ -470,10 +482,11 @@ def mainloop():
                         e.__class__.__name__, e), file=sys.stderr)
                     if s in connexions:      # not the listening sockets
                         drop(s, close)
-        # connections that never listed a game and say nothing
+        # connections without a listed game that say nothing
         now = time.monotonic()
         for s, c in list(connexions.items()):
-            if c.serverkey is None and now - c.lastseen > IDLE_TIMEOUT:
+            if (metaserver.ServersDict.get(c.serverkey) is not c and
+                    now - c.lastseen > IDLE_TIMEOUT):
                 drop(s, c.disconnect)
         for s in ewtd:
             if s in serversockets:

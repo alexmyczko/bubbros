@@ -39,11 +39,14 @@ MSG_RECORDED      = b"\x00"
 
 # The protocol version of this code.  Each side says its own, in fields
 # that older ones ignore: the client to the server (CMSG_HELLO,
-# answered with MSG_HELLO) and in its requests through the
-# meta-server; the server in its listing ('protocol'); the meta-server
-# in its RMSG_UDP_ADDR.  4: MSG_UDP_TOKEN, the meta-server's
-# introductions (RMSG_PUNCH_PROBE), the join's secret in the client's
-# requests and in CMSG_HELLO, and the UDP trial (CMSG_UDP_TRIAL).
+# answered with MSG_HELLO), in its requests through the
+# meta-server and in MMSG_LIST; the server in its listing ('protocol')
+# and its MMSG_START; the meta-server in its RMSG_UDP_ADDR, RMSG_START
+# and RMSG_LIST.  4: MSG_UDP_TOKEN, the meta-server's introductions
+# (RMSG_PUNCH_PROBE), the join's secret in the client's requests and in
+# CMSG_HELLO, the UDP trial (CMSG_UDP_TRIAL), and the
+# meta-server's answer to MMSG_START, without which a server does not
+# list itself (RMSG_START).
 PROTOCOL_VERSION  = 4
 
 CMSG_HELLO        = b"v"   # the client's PROTOCOL_VERSION[, join secret]

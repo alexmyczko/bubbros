@@ -19,10 +19,12 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, 'common'),
                 os.path.join(ROOT, 'metaserver')]
 
 from common import configfile
-from common.msgstruct import message, decodemessage, HOSTNAME
+from common.msgstruct import message, decodemessage, HOSTNAME, PROTOCOL_VERSION
 from metaserver import metaclient
 from metaserver.metastruct import (MMSG_INFO, MMSG_START, MMSG_LIST,
-                                   RMSG_LIST, encodedict, decodedict)
+                                   RMSG_LIST, encodedict, decodedict,
+                                   RMSG_START, START_OK, START_UNAVAILABLE,
+                                   START_REFUSED)
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -304,7 +306,8 @@ class MetaServerHelpers:
 class Registration(MetaServerHelpers, unittest.TestCase):
     """A game server's listing goes through a thread of its own: the game
     never waits for the meta-server, and the thread tries again when the
-    meta-server cannot be reached or the connection is lost."""
+    meta-server cannot be reached or the connection is lost.  It sends its
+    MMSG_START, and its MMSG_INFO only after the meta-server's answer."""
 
     def setUp(self):
         MetaServerHelpers.setUp(self)
@@ -322,11 +325,11 @@ class Registration(MetaServerHelpers, unittest.TestCase):
     def use(self, addr):
         os.environ[metaclient.ENVIRON_VAR] = '%s:%d:%d' % addr
 
-    def registrar(self):
+    def registrar(self, info=b'listing', start=b'+'):
         class Game:
             metastatus = None
         self.game = Game()
-        r = metaclient.Registrar(self.game)
+        r = metaclient.Registrar(self.game, info, start)
         metaclient.metaclisrv = r
         self.addCleanup(setattr, metaclient, 'metaclisrv', None)
         self.addCleanup(r.stop)
@@ -339,9 +342,15 @@ class Registration(MetaServerHelpers, unittest.TestCase):
         l.settimeout(5)
         return l
 
-    def accept(self, l):
+    def accept(self, l, status=START_OK, version=PROTOCOL_VERSION,
+               start=b'+'):
+        # a meta-server that answers the MMSG_START so (status None: an
+        # older one, it does not answer)
         c = self.keep(l.accept()[0])
         c.settimeout(5)
+        self.receive(c, start)
+        if status is not None:
+            c.sendall(message(RMSG_START, status, version))
         return c
 
     def receive(self, c, data):
@@ -361,22 +370,36 @@ class Registration(MetaServerHelpers, unittest.TestCase):
     def test_listing_and_updates(self):
         l = self.metaserver()
         self.use(l.getsockname() + (1,))
-        r = self.registrar()
-        r.update(b'listing 1')
+        r = self.registrar(b'listing 1')
         c = self.accept(l)
         self.receive(c, b'listing 1')
         self.wait_status('listed')
-        r.update(b'listing 2')
-        self.receive(c, b'listing 2')
+        r.update(b'listing 2', b'+')
+        self.receive(c, b'listing 2')       # MMSG_START once per connection
         r.send(b'traceback')
         self.receive(c, b'traceback')
+
+    def test_info_only_after_the_answer(self):
+        saved = metaclient.START_TIMEOUT
+        metaclient.START_TIMEOUT = 1.0
+        self.addCleanup(setattr, metaclient, 'START_TIMEOUT', saved)
+        l = self.metaserver()
+        self.use(l.getsockname() + (1,))
+        self.registrar()
+        c = self.accept(l, None)
+        c.settimeout(0.3)
+        self.assertRaises(socket.timeout, c.recv, 100)
+        c.settimeout(5)
+        c.sendall(message(RMSG_START, START_OK, PROTOCOL_VERSION))
+        self.receive(c, b'listing')
+        self.wait_status('listed')
 
     def test_messages_from_the_metaserver(self):
         from metaserver.metastruct import RMSG_PING, RMSG_PONG, MMSG_ROUTE
         l = self.metaserver()
         self.use(l.getsockname() + (1,))
-        self.registrar().update(b'')
-        c = self.accept(l)
+        self.registrar(b'')
+        c = self.accept(l)                  # (the ping may come with it)
         c.sendall(message(RMSG_PING, b'1.2.3.4:5', b'7.5'))
         buf = b''
         while decodemessage(buf)[0] is None:
@@ -387,23 +410,22 @@ class Registration(MetaServerHelpers, unittest.TestCase):
     def test_connection_lost(self):
         l = self.metaserver()
         self.use(l.getsockname() + (1,))
-        r = self.registrar()
-        r.update(b'listing 1')
+        r = self.registrar(b'listing 1')
         c = self.accept(l)
         self.receive(c, b'listing 1')
         c.close()
         self.wait_status('unreachable')
-        r.update(b'listing 2')
-        c = self.accept(l)                  # it tries again
+        r.update(b'listing 2', b'+')
+        c = self.accept(l)                  # it tries again, START again
         self.receive(c, b'listing 2')       # with the latest listing
         self.wait_status('listed')
 
     def test_no_answer_does_not_wait(self):
         self.use(self.no_answer())
-        r = self.registrar()
         start = time.monotonic()
+        r = self.registrar()
         for i in range(5):
-            r.update(b'listing')
+            r.update(b'listing', b'+')
         self.assertLess(time.monotonic() - start, 0.1)
         self.wait_status('unreachable',
                          metaclient.CONNECT_TIMEOUT + 2)
@@ -411,8 +433,7 @@ class Registration(MetaServerHelpers, unittest.TestCase):
     def test_metaserver_comes_back(self):
         port = free_port()
         self.use(('127.0.0.1', port, 1))
-        r = self.registrar()
-        r.update(b'listing')
+        self.registrar()
         self.wait_status('unreachable')
         l = self.metaserver(port)
         c = self.accept(l)
@@ -432,7 +453,6 @@ class Registration(MetaServerHelpers, unittest.TestCase):
         with mock.patch.object(metaclient, 'create_connection', connect), \
                 mock.patch('sys.stderr'):
             r = self.registrar()
-            r.update(b'listing')
             time.sleep(2.5)
             r.stop()
         gaps = [b - a for a, b in zip(tries, tries[1:])]
@@ -454,8 +474,8 @@ class Registration(MetaServerHelpers, unittest.TestCase):
         with mock.patch.object(metaclient, 'create_connection', connect), \
                 mock.patch('sys.stderr'):
             r = self.registrar()
-            r.update(b'listing')
             c = self.accept(l)
+            self.receive(c, b'listing')
             l.close()               # gone: the next tries fail
             lost = time.monotonic()
             c.close()
@@ -467,11 +487,136 @@ class Registration(MetaServerHelpers, unittest.TestCase):
             self.assertAlmostEqual(gap, delay, delta=0.1)
         self.assertGreaterEqual(len(gaps), 3)
 
+    def not_listed(self, c, status):
+        # closed without a listing, and not tried again
+        self.assertEqual(c.recv(100), b'')
+        self.wait_status(status)
+        time.sleep(1.2)                 # more than RETRY_DELAYS
+        self.assertEqual(self.game.metastatus, status)
+
+    def test_newer_metaserver(self):
+        l = self.metaserver()
+        self.use(l.getsockname() + (1,))
+        self.registrar()
+        c = self.accept(l, START_OK, PROTOCOL_VERSION + 1)
+        self.receive(c, b'listing')
+        self.wait_status('listed')
+
+    def given_up(self, status, version, state):
+        l = self.metaserver()
+        self.use(l.getsockname() + (1,))
+        with mock.patch('sys.stderr', io.StringIO()):
+            self.registrar()
+            c = self.accept(l, status, version)
+            l.settimeout(0.1)
+            self.not_listed(c, state)
+            self.assertRaises(socket.timeout, l.accept)
+
+    def test_older_metaserver(self):
+        self.given_up(START_OK, PROTOCOL_VERSION - 1, 'outofdate')
+
+    def test_refused(self):
+        self.given_up(START_REFUSED, PROTOCOL_VERSION, 'refused')
+
+    def test_no_answer(self):
+        # a meta-server held up, or one older than 4 (which lists the game
+        # on MMSG_START and does not answer): tried again, as an
+        # unreachable one
+        saved = metaclient.START_TIMEOUT
+        metaclient.START_TIMEOUT = 0.3
+        self.addCleanup(setattr, metaclient, 'START_TIMEOUT', saved)
+        l = self.metaserver()
+        self.use(l.getsockname() + (1,))
+        with mock.patch('sys.stderr', io.StringIO()):
+            self.registrar()
+            c = self.accept(l, None)
+            self.assertEqual(c.recv(100), b'')
+            self.wait_status('noanswer')
+            c = self.accept(l)              # tried again: answered now
+            self.receive(c, b'listing')
+            self.wait_status('listed')
+
+    def test_unknown_status(self):
+        # as refused
+        self.given_up(99, PROTOCOL_VERSION, 'refused')
+
+    def test_not_a_metaserver(self):
+        # e.g. a web server: not our messages
+        l = self.metaserver()
+        self.use(l.getsockname() + (1,))
+        err = io.StringIO()
+        with mock.patch('sys.stderr', err):
+            self.registrar()
+            c = self.keep(l.accept()[0])
+            c.settimeout(5)
+            self.receive(c, b'+')
+            c.sendall(b'HTTP/1.1 400 Bad Request\r\nContent-Type: '
+                      b'text/html\r\nConnection: close\r\n\r\n'
+                      b'<html><body>Bad Request</body></html>')
+            l.settimeout(0.1)
+            self.not_listed(c, 'notmeta')
+            self.assertRaises(socket.timeout, l.accept)
+            # the same with a reply too short for a message, then closed
+            self.game.metastatus = None
+            self.use(l.getsockname() + (2,))    # another address
+            l.settimeout(5)
+            c = self.keep(l.accept()[0])
+            c.settimeout(5)
+            self.receive(c, b'+')
+            c.sendall(b'HTTP/1.1 400\r\n\r\n')
+            c.close()
+            self.wait_status('notmeta')
+
+    def test_temporarily_unavailable(self):
+        # tried again, as an unreachable meta-server
+        l = self.metaserver()
+        self.use(l.getsockname() + (1,))
+        err = io.StringIO()
+        with mock.patch('sys.stderr', err):
+            self.registrar()
+            c = self.accept(l, START_UNAVAILABLE)
+            self.assertEqual(c.recv(100), b'')
+            self.wait_status('unavailable')
+            c = self.accept(l, START_UNAVAILABLE)
+            self.assertEqual(c.recv(100), b'')
+            c = self.accept(l)
+            self.receive(c, b'listing')
+            self.wait_status('listed')
+
+    def test_another_metaserver_after_one_given_up(self):
+        old = self.metaserver()
+        self.use(old.getsockname() + (1,))
+        with mock.patch('sys.stderr', io.StringIO()):
+            r = self.registrar()
+            self.not_listed(self.accept(old, START_REFUSED), 'refused')
+            new = self.metaserver()
+            self.use(new.getsockname() + (1,))
+            r.update(b'listing', b'+')  # the game registers again
+            c = self.accept(new)
+            self.receive(c, b'listing')
+            self.wait_status('listed')
+            # back to the first one: tried again, as another address
+            self.use(old.getsockname() + (1,))
+            new.close()
+            c.close()
+            self.not_listed(self.accept(old, START_REFUSED), 'refused')
+
+    def test_lost_before_the_answer(self):
+        # as any lost connection: tried again
+        l = self.metaserver()
+        self.use(l.getsockname() + (1,))
+        with mock.patch('sys.stderr', io.StringIO()):
+            self.registrar()
+            self.accept(l, None).close()
+            self.wait_status('unreachable')
+            c = self.accept(l)
+            self.receive(c, b'listing')
+            self.wait_status('listed')
+
     def test_stop(self):
         l = self.metaserver()
         self.use(l.getsockname() + (1,))
         r = self.registrar()
-        r.update(b'listing')
         c = self.accept(l)
         self.receive(c, b'listing')
         r.stop()                    # the meta-server drops the listing
@@ -489,19 +634,20 @@ class Listing(unittest.TestCase):
         fake.joined_hooks = []
         updates = []
         class Registrar:
-            def __init__(self, game):
-                pass
-            def update(self, data):
-                updates.append(data)
+            def __init__(self, game, info, start):
+                updates.append((info, start))
         game = mock.Mock(FnDesc='x')
         game.FnExtraDesc.return_value = 'y'
         with mock.patch.dict(sys.modules, {'gamesrv': fake}), \
              mock.patch.object(metaclient, 'Registrar', Registrar), \
              mock.patch.object(metaclient, 'metaclisrv', None):
             metaclient.meta_register(game)
-        msg = decodemessage(updates[0])[0]
+        info, start = updates[0]
+        msg = decodemessage(info)[0]
         self.assertEqual(msg[0], MMSG_INFO)
         self.assertEqual(decodedict(msg[1])['protocol'], PROTOCOL_VERSION)
+        self.assertEqual(decodemessage(start)[0],
+                         (MMSG_START, 1234, PROTOCOL_VERSION))
         self.assertGreaterEqual(PROTOCOL_VERSION, 4)
 
 
@@ -1848,6 +1994,93 @@ class NotRegistered(unittest.TestCase):
         self.assertEqual(result.code, 1)
         self.assertLess(t, 2.5)                 # not JOIN_TIMEOUT
         self.assertEqual(err.count('is not registered on the meta-server'), 1)
+
+
+class NotAMetaServerClient(unittest.TestCase):
+    """A meta-server address where another service answers (here a web
+    server): the client says so, without a traceback."""
+
+    PAGE = (b'HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n'
+            b'Connection: close\r\n\r\n<html><body>Bad Request</body>'
+            b'</html>')
+
+    def service(self, reply, close=False):
+        l = socket.socket()
+        self.addCleanup(l.close)
+        l.bind(('127.0.0.1', 0))
+        l.listen(5)
+        conns = []
+        self.addCleanup(lambda: [c.close() for c in conns])
+        def serve():
+            while True:
+                try:
+                    c, addr = l.accept()
+                except OSError:
+                    return
+                conns.append(c)
+                c.sendall(reply)
+                if close:
+                    c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        return l.getsockname() + (1,)
+
+    def test_join(self):
+        # the ways through it stop; the direct attempt goes on
+        import io
+        del metaclient.connect.__defaults__[0][:]
+        addr = self.service(self.PAGE)
+        cli = metaclient.MetaClientCli('127.0.0.1:%d' % free_port(), None,
+                                       addr)
+        err = io.StringIO()
+        t0 = time.monotonic()
+        with mock.patch('sys.stderr', err):
+            with self.assertRaises(SystemExit) as cm:
+                cli.run()
+            time.sleep(0.5)             # what the other threads print
+        self.assertEqual(cm.exception.code, 1)
+        self.assertLess(time.monotonic() - t0, 5)   # not JOIN_TIMEOUT
+        self.assertNotIn('Traceback', err.getvalue())
+
+    def list(self, addr):
+        # no list, no exception, and it does not wait for ever
+        import io
+        del metaclient.connect.__defaults__[0][:]
+        out = io.StringIO()
+        t0 = time.monotonic()
+        with mock.patch('sys.stdout', out), mock.patch('sys.stderr'):
+            metaclient.print_server_list(addr)
+        self.assertEqual(out.getvalue(), '')
+        return time.monotonic() - t0
+
+    def test_list_says_the_protocol_version(self):
+        from metaserver.metastruct import encodedict
+        l = socket.socket()
+        self.addCleanup(l.close)
+        l.bind(('127.0.0.1', 0))
+        l.listen(1)
+        got = []
+        def serve():
+            c, addr = l.accept()
+            c.settimeout(5)
+            got.append(c.recv(100))
+            c.sendall(message(RMSG_LIST, encodedict({}), PROTOCOL_VERSION))
+            c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        self.list(l.getsockname() + (1,))
+        self.assertEqual(got, [message(MMSG_LIST, PROTOCOL_VERSION)])
+
+    def test_list(self):
+        self.assertLess(self.list(self.service(self.PAGE)), 2)
+
+    def test_list_closed(self):
+        self.assertLess(self.list(self.service(b'', close=True)), 2)
+
+    def test_list_no_answer(self):
+        saved = metaclient.ANSWER_TIMEOUT
+        metaclient.ANSWER_TIMEOUT = 0.3
+        self.addCleanup(setattr, metaclient, 'ANSWER_TIMEOUT', saved)
+        self.assertLess(self.list(self.service(b'SSH-2.0-OpenSSH_9.6\r\n')),
+                        2)
 
 
 class Page(unittest.TestCase):

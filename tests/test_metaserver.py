@@ -16,10 +16,11 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'common'),
                 os.path.join(ROOT, 'metaserver')]
 
-from common.msgstruct import message, decodemessage
+from common.msgstruct import message, decodemessage, PROTOCOL_VERSION
 from metaserver.metastruct import (MMSG_INFO, MMSG_START, MMSG_LIST,
                                    MMSG_TRACEBACK, RMSG_LIST, encodedict,
-                                   decodedict)
+                                   decodedict, RMSG_START, START_OK,
+                                   START_UNAVAILABLE)
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -108,6 +109,56 @@ class MetaServerRobustness(unittest.TestCase):
         # clients send their UDP there, with no way to learn another
         self.assertEqual(self.ms.metaserver.udpport, self.port)
 
+    def answer(self, s):
+        s.settimeout(5)
+        buf = b''
+        while decodemessage(buf)[0] is None:
+            buf += s.recv(65536)
+        return decodemessage(buf)[0]
+
+    def listed(self, port):
+        return [k for k in self.listing() if k.endswith(':%d' % port)]
+
+    def test_list_says_the_protocol_version(self):
+        # to an older client too, which ignores it
+        for request in (message(MMSG_LIST, PROTOCOL_VERSION),
+                        message(MMSG_LIST)):
+            s = self.connect()
+            s.sendall(request)
+            msg = self.answer(s)
+            self.assertEqual((msg[0], msg[2]), (RMSG_LIST, PROTOCOL_VERSION))
+
+    def test_server_of_4_listed_on_its_start(self):
+        g = self.connect()
+        g.sendall(message(MMSG_START, 30004, PROTOCOL_VERSION))
+        self.assertEqual(self.answer(g),
+                         (RMSG_START, START_OK, PROTOCOL_VERSION))
+        self.assertEqual(len(self.listed(30004)), 1)
+        g.sendall(message(MMSG_INFO, encodedict({'desc': b'new'})))
+        time.sleep(0.3)
+        info = decodedict([v for k, v in self.listing().items()
+                           if k.endswith(':30004')][0])
+        self.assertEqual(info['desc'], b'new')
+
+    def test_older_server_without_an_answer(self):
+        g = self.register({'desc': b'old'}, 30005)
+        self.assertEqual(len(self.listed(30005)), 1)
+        g.settimeout(0.3)
+        self.assertRaises(socket.timeout, g.recv, 100)
+
+    def test_list_full(self):
+        ms = self.ms
+        saved = ms.MAX_SERVERS
+        ms.MAX_SERVERS = len(ms.metaserver.ServersDict)
+        self.addCleanup(setattr, ms, 'MAX_SERVERS', saved)
+        g = self.connect()
+        g.sendall(message(MMSG_START, 30006, PROTOCOL_VERSION))
+        self.assertEqual(self.answer(g),
+                         (RMSG_START, START_UNAVAILABLE, PROTOCOL_VERSION))
+        g.sendall(message(MMSG_INFO, encodedict({'desc': b'full'})))
+        time.sleep(0.3)
+        self.assertEqual(self.listed(30006), [])
+
     def test_page_escapes_what_peers_send(self):
         self.register({'desc': b'Escaping test',
                        'httpport': b'"><script>alert(1)</script>'}, 30001)
@@ -160,6 +211,10 @@ class MetaServerRobustness(unittest.TestCase):
     def test_idle_connection_without_a_game_is_dropped(self):
         s = self.connect()
         self.assertTrue(closed_by_server(s, timeout=5))
+
+    def test_listed_game_is_kept(self):
+        s = self.register({'desc': b'kept'}, 30008)
+        self.assertFalse(closed_by_server(s, timeout=2))
 
     def test_crash_reports_are_capped(self):
         for f in os.listdir(self.tbdir):

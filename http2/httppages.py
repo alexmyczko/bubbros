@@ -271,6 +271,16 @@ class PageServer:
             'listed': '<p>Listed on the Internet server list %s.</p>' % where,
             'unreachable': '<p>Not listed: cannot reach the Internet server '
                            'list %s.</p>' % where,
+            'unavailable': '<p>Not listed: the Internet server list %s is '
+                           'temporarily unavailable.</p>' % where,
+            'noanswer': '<p>Not listed: no answer from the Internet server '
+                        'list %s.</p>' % where,
+            'notmeta': '<p>Not listed: %s is not an Internet server '
+                       'list.</p>' % where,
+            'refused': '<p>Not listed: refused by the Internet server list '
+                       '%s.</p>' % where,
+            'outofdate': '<p>Not listed: the Internet server list %s is out '
+                         'of date.</p>' % where,
             'unset': '<p>Not listed: no Internet server list is set.</p>',
             }.get(status, '')
 

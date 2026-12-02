@@ -6,10 +6,11 @@ sys.path.insert(0, os.path.dirname(LOCALDIR))
 from common.msgstruct import *
 from socket import error
 
-MMSG_INFO     = b'I'
-MMSG_START    = b'+'
+MMSG_INFO     = b'I'    # the description shown in the list
+MMSG_START    = b'+'    # port, protocol version (older: port): list me
+                        # (from 4: answered with RMSG_START)
 MMSG_STOP     = b'-'
-MMSG_LIST     = b'L'
+MMSG_LIST     = b'L'    # protocol version (older: nothing)
 MMSG_ROUTE    = b'R'
 MMSG_TRACEBACK= b'T'
 MMSG_UDP_ADDR = b'U'    # pattern, protocol version (older: pattern)
@@ -22,7 +23,8 @@ RMSG_PING     = b'p'
 RMSG_PONG     = b'o'
 RMSG_SYNC     = b'y'
 RMSG_CONNECT  = b'c'
-RMSG_LIST     = b'l'
+RMSG_LIST     = b'l'    # the list, protocol version of the
+                        # meta-server (older: the list)
 RMSG_UDP_ADDR = b'u'    # host, port, protocol version of the
                         # meta-server (older: host, port), or nothing
 RMSG_UDP_CONN = b'd'    # secret, port, protocol version (older:
@@ -33,6 +35,17 @@ RMSG_PUNCH    = b'h'    # to the server: client key, host, port, secret,
                         # protocol version of the client
                         # to the client: server key, host, port (or
                         # nothing: no introduction)
+RMSG_START    = b's'    # status, protocol version of the meta-server:
+                        # the answer to the MMSG_START of a server of 4
+                        # and up
+
+# RMSG_START's status: a server sends its MMSG_INFO only after START_OK
+# from a meta-server of its protocol version or newer; it tries again
+# later only after START_UNAVAILABLE (e.g. the list is full), not after
+# START_REFUSED or another status
+START_OK = 0
+START_UNAVAILABLE = 1
+START_REFUSED = 2
 
 
 # A listed server and the meta-server say nothing while nobody joins:
@@ -118,6 +131,9 @@ class MessageSocket:
         if not data:
             self.disconnect()
             return
+        self.handle(data)
+
+    def handle(self, data):
         self.buffer += data
         while 1:
             msg, self.buffer = decodemessage(self.buffer)

@@ -53,7 +53,8 @@ class BubBobGame(gamesrv.Game):
         self.extralife  = extralife
         self.autoreset  = autoreset
         self.metaserver = metaserver
-        self.metastatus = None     # 'listed', 'unreachable' or 'unset'
+        self.metastatus = None     # 'listed', 'unset', 'refused', 'unavailable',
+                                   # 'unreachable', 'noanswer', 'notmeta', 'outofdate'
         self.f_monsters = monsters
         self.updatemetaserver()
         levelsname, ext = os.path.splitext(os.path.basename(levelfile))

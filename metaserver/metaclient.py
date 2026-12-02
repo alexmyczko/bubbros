@@ -2,6 +2,14 @@ import sys, os, time, random, ast
 from select import select
 from socket import *
 from metastruct import *
+import struct
+
+# what decodemessage() raises for data that is not our messages: whatever
+# answers there is not a meta-server (e.g. a web server)
+NOT_MESSAGES = (struct.error, ValueError, OverflowError)
+
+class NotAMetaServer(Exception):
+    pass
 
 VERSION_TAG = 1601
 
@@ -561,17 +569,33 @@ class MetaClientSrv(MessageSocket):
 # loss costs little, and an unreachable meta-server is not flooded.
 RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0, 40.0, 60.0)
 
+# how long a meta-server may take to answer
+ANSWER_TIMEOUT = 10.0       # MMSG_LIST
+START_TIMEOUT = 30.0        # MMSG_START
+
+# A game server sends MMSG_START first, which lists it, and goes on (its
+# MMSG_INFO) only after START_OK from a meta-server of its protocol
+# version or newer; else it closes the connection, which unlists it.
+# After START_UNAVAILABLE, or no answer within START_TIMEOUT (a
+# meta-server held up, or older than 4, which never answers), it tries
+# again later, as for an unreachable meta-server.  After anything else
+# (START_REFUSED, another status, an older meta-server, or not a
+# meta-server at all), it is not listed there until the meta-server's
+# address changes or the game registers anew (a restart, or a new game
+# after a game over).
 class Registrar:
     """A game server's listing on the meta-server, kept up by a thread of
     its own: the game never waits for the meta-server, and when it cannot
-    be reached, or the connection is lost, the thread tries again."""
+    be reached, or the connection is lost, the thread tries again (but
+    see above)."""
 
-    def __init__(self, game):
+    def __init__(self, game, info, start):
         import threading
         self.game = game
         self.lock = threading.Lock()
-        self.listing = None     # the latest MMSG_INFO + MMSG_START
-        self.listing_sent = False
+        self.info = info        # the latest MMSG_INFO
+        self.info_sent = False
+        self.start = start      # the latest MMSG_START
         self.outbox = []        # other messages to send
         self.stopped = False
         self.wake_r, self.wake_w = socketpair()
@@ -579,10 +603,11 @@ class Registrar:
 
     # ---- in the game's thread ----
 
-    def update(self, listing):
+    def update(self, info, start):
         with self.lock:
-            self.listing = listing
-            self.listing_sent = False
+            self.info = info
+            self.info_sent = False
+            self.start = start      # for the next connection
         self.wakeup()
 
     def send(self, data):
@@ -628,9 +653,46 @@ class Registrar:
             if select([self.wake_r], [], [], left)[0]:
                 self.wake_r.recv(1024)
 
+    def ask_start(self, s, start):
+        """Send MMSG_START, and wait for the meta-server's answer: its
+        (status, protocol version) and the data after it, or None if it
+        does not answer within START_TIMEOUT.  Raises error if the
+        connection is lost, NotAMetaServer if what comes is not our
+        messages."""
+        s.sendall(start)
+        end = time.monotonic() + START_TIMEOUT
+        buf = b''
+        while not self.stopped:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            iwtd = select([s, self.wake_r], [], [], left)[0]
+            if self.wake_r in iwtd:
+                self.wake_r.recv(1024)
+            if s in iwtd:
+                data = s.recv(2048)
+                if not data:
+                    if buf:
+                        raise NotAMetaServer    # not a whole message
+                    raise error('connection closed')
+                buf += data
+                while True:
+                    try:
+                        msg, buf = decodemessage(buf)
+                    except NOT_MESSAGES:
+                        raise NotAMetaServer
+                    if msg is None:
+                        break
+                    if (msg[0] == RMSG_START and len(msg) > 2 and
+                            isinstance(msg[1], int) and
+                            isinstance(msg[2], int)):
+                        return msg[1:3], buf
+        return None, b''
+
     def run(self):
-        failed = None
+        failed = None           # how the last attempt failed, if it did
         failures = 0            # in a row
+        given_up = None         # the address of a meta-server not to try
         next_attempt = time.monotonic()
         try:
             while not self.stopped:
@@ -638,23 +700,85 @@ class Registrar:
                 if self.stopped:
                     break
                 addr = address()
-                if addr is None:
+                if addr != given_up:
+                    given_up = None         # another address: tried
+                if addr is None or addr == given_up:
                     next_attempt = time.monotonic() + RETRY_DELAYS[-1]
                     continue
+                with self.lock:
+                    start = self.start
                 try:
                     s = create_connection(addr[:2], CONNECT_TIMEOUT)
                     s.settimeout(None)
                     keepalive(s)
                 except (error, OSError) as e:
+                    state = 'unreachable'
+                    why = ('*** cannot reach the meta-server %s:%d: %s'
+                           % (addr[:2] + (e,)))
+                else:
+                    try:
+                        answer, rest = self.ask_start(s, start)
+                    except NotAMetaServer:
+                        answer, rest = 'not a meta-server', b''
+                    except error:
+                        # lost before it answered: as any lost connection
+                        s.close()
+                        failed = None
+                        failures = 1
+                        next_attempt = time.monotonic() + RETRY_DELAYS[0]
+                        self.setstatus('unreachable')
+                        continue
+                    if self.stopped:
+                        s.close()
+                        break
+                    if answer == 'not a meta-server':
+                        status, version = 'notmeta', None
+                    else:
+                        status, version = answer or (None, None)
+                    if status == START_OK and version >= PROTOCOL_VERSION:
+                        state = None
+                    else:
+                        s.close()
+                        if status == 'notmeta':
+                            state = 'notmeta'
+                            why = '*** %s:%d is not a meta-server' % addr[:2]
+                        elif status is None:
+                            state = 'noanswer'
+                            why = ('*** no answer from the meta-server %s:%d'
+                                   % addr[:2])
+                        elif status not in (START_OK, START_UNAVAILABLE):
+                            # refused, or a status this version does not
+                            # know: as refused
+                            state = 'refused'
+                            why = ('*** refused by the meta-server %s:%d'
+                                   % addr[:2])
+                        elif status == START_OK:
+                            state = 'outofdate'
+                            why = ('*** the meta-server %s:%d is out of date'
+                                   ' (protocol %d < %d)'
+                                   % (addr[:2] + (version, PROTOCOL_VERSION)))
+                        else:
+                            state = 'unavailable'
+                            why = ('*** the meta-server %s:%d is temporarily'
+                                   ' unavailable' % addr[:2])
+                if state in ('notmeta', 'refused', 'outofdate'):
+                    # not tried again (see the comment above Registrar)
+                    print(why, file=sys.stderr)
+                    given_up = addr
+                    failed = None
+                    failures = 0
+                    next_attempt = time.monotonic()
+                    self.setstatus(state)
+                    continue
+                if state is not None:
                     delay = RETRY_DELAYS[min(failures, len(RETRY_DELAYS) - 1)]
-                    if failed is None:
-                        print('*** cannot reach the meta-server %s:%d: %s '
-                              '(trying again in %d seconds, then less often)'
-                              % (addr[:2] + (e, delay)), file=sys.stderr)
-                    failed = e
+                    if failed != state:
+                        print('%s (trying again in %d seconds, then less '
+                              'often)' % (why, delay), file=sys.stderr)
+                    failed = state
                     failures += 1
                     next_attempt = time.monotonic() + delay
-                    self.setstatus('unreachable')
+                    self.setstatus(state)
                     continue
                 failed = None
                 failures = 0
@@ -662,8 +786,9 @@ class Registrar:
                       file=sys.stderr)
                 conn = MetaClientSrv(s, self.game)
                 with self.lock:
-                    self.listing_sent = False
+                    self.info_sent = False
                 try:
+                    conn.handle(rest)       # what came after the answer
                     self.serve(conn)
                 except Exception:
                     import traceback
@@ -683,9 +808,9 @@ class Registrar:
                 data = b''.join(self.outbox)
                 del self.outbox[:]
                 listing = None
-                if not self.listing_sent and self.listing is not None:
-                    listing = self.listing
-                    self.listing_sent = True
+                if not self.info_sent:
+                    listing = self.info
+                    self.info_sent = True
             try:
                 if listing is not None:
                     conn.s.sendall(listing)
@@ -726,10 +851,12 @@ def meta_register(game):
 
     if joinways.done not in gamesrv.joined_hooks:
         gamesrv.joined_hooks.append(joinways.done)
+    info = message(MMSG_INFO, encodedict(info))
+    start = message(MMSG_START, port, PROTOCOL_VERSION)
     if metaclisrv is None:
-        metaclisrv = Registrar(game)
-    metaclisrv.update(message(MMSG_INFO, encodedict(info)) +
-                      message(MMSG_START, port))
+        metaclisrv = Registrar(game, info, start)
+    else:
+        metaclisrv.update(info, start)
 
 def meta_unregister(game):
     global metaclisrv
@@ -973,7 +1100,19 @@ class MetaClientCli:
             return
         try:
             while 1:
-                msg, self.buffer = decodemessage(self.buffer)
+                try:
+                    msg, self.buffer = decodemessage(self.buffer)
+                except NOT_MESSAGES:
+                    # whatever answers there is not a meta-server: the ways
+                    # through it stop, the direct attempt goes on
+                    if not self.nohost:
+                        self.say('*** %s:%d is not a meta-server'
+                                 % self.metaserver[:2])
+                    self.nohost = True
+                    self.buffer = b''
+                    if self.joined:
+                        self.s.close()
+                    sys.exit()
                 if msg is not None:
                     if msg[0] == RMSG_UDP_ADDR:
                         if len(msg) > 3 and isinstance(msg[3], int):
@@ -1244,7 +1383,7 @@ class MetaClientCli:
         while True:
             if self.gotudpport:
                 return True
-            if time.monotonic() >= until:
+            if time.monotonic() >= until or self.nohost:
                 return False
             try:
                 s.sendto(pattern, self.metaserver)
@@ -1298,15 +1437,38 @@ def meta_connect(serverkey, backconnectport=None, metaserver=None):
     return s
 
 def print_server_list(addr=None):
+    if addr is None:
+        addr = address()
     s = connect(addr=addr)
     if s is not None:
-        s.sendall(message(MMSG_LIST))
-        buffer = b""
-        while decodemessage(buffer)[0] is None:
-            buffer += s.recv(8192)
-        s.close()
-        msg = decodemessage(buffer)[0]
-        assert msg[0] == RMSG_LIST
+        msg = None
+        try:
+            s.settimeout(ANSWER_TIMEOUT)
+            s.sendall(message(MMSG_LIST, PROTOCOL_VERSION))
+            buffer = b""
+            while msg is None:
+                data = s.recv(8192)
+                if not data:
+                    print('disconnected from the meta-server', file=sys.stderr)
+                    return
+                buffer += data
+                msg, buffer = decodemessage(buffer)
+        except timeout:
+            print('*** no answer from the meta-server %s:%d' % addr[:2],
+                  file=sys.stderr)
+            return
+        except error as e:
+            print('disconnected from the meta-server: %s' % e,
+                  file=sys.stderr)
+            return
+        except NOT_MESSAGES:
+            msg = None
+        finally:
+            s.close()
+        if msg is None or msg[0] != RMSG_LIST or len(msg) < 2:
+            print('*** %s:%d is not a meta-server' % addr[:2],
+                  file=sys.stderr)
+            return
         entries = decodedict(msg[1])
         if not entries:
             print('No registered server.', file=sys.stderr)
