@@ -590,8 +590,10 @@ class Playfield:
             self.udpsock_low = None
             self.s.udp_over_udp_decoder = self.udp_over_udp_decoder
             self.start_udp_over_tcp()
+            print("frames: in the stream over UDP", file=sys.stderr)
         elif self.pending_udp_data is not None:
             port = MSG_INLINE_FRAME
+            print("frames: in the TCP stream", file=sys.stderr)
         else:
             if '*udpsock*' in PORTS:
                 udpsock, (host, outside) = PORTS['*udpsock*']
@@ -601,6 +603,7 @@ class Playfield:
                     port = outside      # the port the meta-server saw
             else:
                 port = self.open_udp_frames()
+            print("frames: over UDP to port", port, file=sys.stderr)
         # the server sends the frames to this port at our address
         outbound = []
         outbound.append(message(CMSG_UDP_PORT, port))
@@ -632,8 +635,7 @@ class Playfield:
         return port
 
     def fall_back_to_tcp(self, why):
-        print("Note: routing UDP traffic over TCP", end=' ')
-        print("(%s)" % why)
+        print("Note: routing UDP traffic over TCP (%s)" % why, file=sys.stderr)
         self.start_udp_over_tcp()
         self.transport.sendall_tcp(message(CMSG_UDP_PORT, MSG_INLINE_FRAME))
         self.udp_retry_at = time.monotonic() + UDP_RETRY_DELAY
@@ -703,6 +705,7 @@ class Playfield:
             self.dyndecompress = [[None, None, None, None] for i in range(8)]
             self.dynnorepeat = None
             self.transport.sendall_tcp(message(CMSG_UDP_PORT, port))
+            print("frames: over UDP to port %d again" % port, file=sys.stderr)
         else:
             s.close()
             self.udp_retry_at = time.monotonic() + UDP_RETRY_DELAY

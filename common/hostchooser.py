@@ -54,7 +54,8 @@ def answer_ping(s, descr, addr, extra='', httpport='', meta=None):
             answer += ':meta %s %d' % meta
         s.sendto(answer.encode('utf-8'), source)
     else:
-        print("unexpected data on UDP port %d by" % UDP_PORT, source, file=sys.stderr)
+        print("unexpected data on UDP port %d by" % s.getsockname()[1],
+              source, file=sys.stderr)
 
 
 def pong_meta(fields):

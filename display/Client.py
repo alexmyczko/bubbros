@@ -206,7 +206,7 @@ def bindudpport(port):
 
 def directconnect(sockaddr):
     buildcolors()
-    print("connecting to %s:%d..." % sockaddr)
+    print("connecting to %s:%d..." % sockaddr, file=sys.stderr)
     from socket import socket, AF_INET, SOCK_STREAM, error
     from metaserver.metaclient import JOIN_TIMEOUT
     s = socket(AF_INET, SOCK_STREAM)
@@ -220,6 +220,7 @@ def directconnect(sockaddr):
         print("*** cannot connect to %s:%d: %s" % (sockaddr + (e,)),
               file=sys.stderr)
         sys.exit(1)
+    print("connected: direct TCP", file=sys.stderr)
     return s, s.getpeername()
 
 def metaconnect(serverkey, metaserver=None):

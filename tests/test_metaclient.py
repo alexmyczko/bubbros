@@ -3,6 +3,7 @@
 No network beyond 127.0.0.1."""
 
 import errno
+import io
 import os
 import socket
 import sys
@@ -139,9 +140,13 @@ class DirectJoin(unittest.TestCase):
                             '127.0.0.1:%d' % port],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 1)
+        # the lines of a join all go to the errors, as through the
+        # meta-server
+        self.assertIn('connecting to 127.0.0.1:%d...' % port, p.stderr)
         self.assertIn('*** cannot connect to 127.0.0.1:%d: ' % port,
                       p.stderr)
         self.assertNotIn('Traceback', p.stderr)
+        self.assertEqual(p.stdout, '')
 
     def test_fixed_udp_port_taken(self):
         # --port UDP=N where N is taken: one line why, and exit status 1,
@@ -235,6 +240,8 @@ class DirectJoin(unittest.TestCase):
             s, addr = client.directconnect(game.getsockname())
         self.addCleanup(s.close)
         self.assertIsNone(s.gettimeout())       # blocking again
+        self.assertIn('connected: direct TCP', err.getvalue())
+        self.assertEqual(out.getvalue(), '')
 
     def test_time_limit(self):
         # a SYN that is never answered: given up after JOIN_TIMEOUT, as a
@@ -611,7 +618,7 @@ class UdpHandshake(unittest.TestCase):
         class Game:
             def udp_endpoint(self):
                 return Endpoint()
-            def newclient_threadsafe(self, sock, addr):
+            def newclient_threadsafe(self, sock, addr, how):
                 joined.append(sock)
         a, b = socket.socketpair()
         self.addCleanup(a.close)
@@ -620,7 +627,7 @@ class UdpHandshake(unittest.TestCase):
         cli = metaclient.MetaClientCli('127.0.0.1:1', None,
                                        ('127.0.0.1', free_port()))
         def routemsg(code, secret, port, version):
-            srv.udp_request(('127.0.0.1', port), secret)
+            srv.udp_request(('127.0.0.1', port), secret, 'asks')
         cli.routemsg = routemsg
         csock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(csock.close)
@@ -718,7 +725,7 @@ class UdpHandshakeClosed(unittest.TestCase):
             finally:
                 done.set()
         srv.udp_accept = accept
-        srv.udp_request(caddr, 1234)
+        srv.udp_request(caddr, 1234, 'asks')
         csock.settimeout(5)
         packet, addr = csock.recvfrom(200)          # the server's 'B'
         self.assertEqual(packet[:3], b'B' + bytes([1234 & 0xFF, 1234 >> 8]))
@@ -946,9 +953,9 @@ class UdpJoins(unittest.TestCase):
         self.srv.udp_accept = lambda addr, secret, join: \
             self.started.append((addr, secret, join))
 
-    def request(self, addr, secret):
+    def request(self, addr, secret, asks='asks'):
         # udp_accept() runs in a thread of its own
-        self.srv.udp_request(addr, secret)
+        self.srv.udp_request(addr, secret, asks)
         time.sleep(0.05)
 
     def test_one_handshake_per_join(self):
@@ -1392,12 +1399,12 @@ class JoinOver(unittest.TestCase):
         srv, started = self.server()
         metaclient.joinways.done(4321)
         with mock.patch('sys.stderr'):
-            srv.udp_request(('127.0.0.1', 5000), 4321)
+            srv.udp_request(('127.0.0.1', 5000), 4321, 'asks')
             srv.msg_connect(b'127.0.0.1:1', 5000, 4321)
             srv.msg_sync(b'127.0.0.1:1', 5000, b'0', b'0', b'0', 4321)
         time.sleep(0.1)
         self.assertEqual(started, [])
-        srv.udp_request(('127.0.0.1', 5000), 1234)      # another join
+        srv.udp_request(('127.0.0.1', 5000), 1234, 'asks')   # another join
         time.sleep(0.1)
         self.assertEqual(len(started), 1)
 
@@ -1423,7 +1430,7 @@ class JoinOver(unittest.TestCase):
         client.settimeout(1.0)
         addr = client.getsockname()
         with mock.patch('sys.stderr'):
-            srv.udp_request(addr, 4321)
+            srv.udp_request(addr, 4321, 'asks')
             client.recv(100)                    # a hello
             metaclient.joinways.done(4321)
             time.sleep(0.4)
@@ -1477,7 +1484,8 @@ class JoinOver(unittest.TestCase):
 
 
 class Found(unittest.TestCase):
-    """The first way that connects wins, the others are closed."""
+    """The first way that connects wins, and says so; the others are
+    closed, without a word."""
 
     def test_second_way_is_closed(self):
         cli = metaclient.MetaClientCli('127.0.0.1:1', None,
@@ -1485,10 +1493,12 @@ class Found(unittest.TestCase):
         first, second = socket.socketpair()
         self.addCleanup(first.close)
         self.addCleanup(second.close)
-        cli.found(first)
-        cli.found(second)
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            cli.found(first, 'test', 'first won')
+            cli.found(second, 'test', 'second won')
         self.assertIs(cli.resultsocket, first)
         self.assertEqual(second.fileno(), -1)
+        self.assertEqual(err.getvalue(), 'first won\n')
 
     def test_one_winner_among_threads(self):
         cli = metaclient.MetaClientCli('127.0.0.1:1', None,
@@ -1499,15 +1509,17 @@ class Found(unittest.TestCase):
         start = threading.Event()
         def find(s):
             start.wait()
-            cli.found(s)
+            cli.found(s, 'test', 'won')
         threads = [threading.Thread(target=find, args=(s,)) for s in socks]
         for t in threads:
             t.start()
-        start.set()
-        for t in threads:
-            t.join()
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            start.set()
+            for t in threads:
+                t.join()
         self.assertEqual([s for s in socks if s.fileno() != -1],
                          [cli.resultsocket])
+        self.assertEqual(err.getvalue(), 'won\n')
 
 
 class Introduction(unittest.TestCase):

@@ -10,10 +10,7 @@ talks to a Transport and does not know what is underneath:
 
  * NativeTransport   regular TCP and UDP sockets, for the Python clients
                      (the X, Windows, pygame and GTK display drivers) and
-                     the Java applet;
- * BrowserTransport  WebSockets for the stream and a WebRTC data channel
-                     for the datagrams, for the HTML5 client.  It needs
-                     extra packages and lives in html5server.py.
+                     the Java applet.
 
 On the server, the datagrams of all the NativeTransport clients go
 through one UdpEndpoint: the UDP socket on the port number of the game's
