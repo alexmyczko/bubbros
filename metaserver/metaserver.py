@@ -14,7 +14,6 @@ if __name__ == '__main__':
 
 META_SERVER_HTTP_PORT = 8050
 META_SERVER_PORT = 8055
-META_SERVER_UDP_PORT = 8055
 # the icon shown next to each game: the bonus images made by
 # ../bubbob/doc/bonus-doc.py if they exist, else the dragon of this page
 IMAGE_DIR = os.path.join(HERE, os.pardir, 'bubbob', 'doc', 'images')
@@ -47,7 +46,7 @@ def tracebackfiles():
 
 class MetaServer:
 
-    def __init__(self, port=META_SERVER_PORT, udpport=META_SERVER_UDP_PORT):
+    def __init__(self, port=META_SERVER_PORT):
         s = socket(AF_INET, SOCK_STREAM)
         s.bind(('', port))
         s.listen(5)
@@ -55,8 +54,10 @@ class MetaServer:
         self.ServersDict = {}
         self.ServersList = []
         serversockets[s] = self.clientconnect, sys.exit
+        # UDP on the same port: clients send there (v1 ones always to
+        # 8055, the default)
         self.udpsock = socket(AF_INET, SOCK_DGRAM)
-        self.udpsock.bind(('', udpport))
+        self.udpsock.bind(('', s.getsockname()[1]))
         self.udpport = self.udpsock.getsockname()[1]
         serversockets[self.udpsock] = self.udp_message, None
         self.udpdata = []
@@ -124,7 +125,10 @@ class MetaServer:
         return self.ServersDict[key]
 
     def udp_message(self):
-        data, addr = self.udpsock.recvfrom(32)
+        try:
+            data, addr = self.udpsock.recvfrom(32)
+        except error:
+            return      # e.g. a longer datagram, on Windows: not ours
         self.udpdata.append((data, addr))
         if len(self.udpdata) > 50:
             del self.udpdata[0]
@@ -134,16 +138,16 @@ class MetaServer:
     def introduce(self, punch, serveraddr):
         # the server's game port, as seen from here: give each side the
         # other's address, and both send to the other
-        client, clientaddr, secret, server, t = punch
+        client, clientaddr, secret, version, server, t = punch
         host, port = clientaddr
         server.sendmsg(message(RMSG_PUNCH, client.key.encode('utf-8'),
-                               host.encode('ascii'), port, secret))
+                               host.encode('ascii'), port, secret, version))
         host, port = serveraddr
         client.sendmsg(message(RMSG_PUNCH, server.serverkey.encode('utf-8'),
                                host.encode('ascii'), port))
 
     def forget_old_punches(self):
-        limit = time.time() - 10.0
+        limit = time.monotonic() - 10.0
         for nonce, punch in list(self.punches.items()):
             if punch[-1] < limit:
                 del self.punches[nonce]
@@ -153,6 +157,7 @@ class Connexion(MessageSocket):
 
     def __init__(self, s, addr):
         MessageSocket.__init__(self, s)
+        keepalive(s)
         self.serverinfo = {
             'time': int(time.time()),
             'icon': random.choice(ICONS),
@@ -161,7 +166,8 @@ class Connexion(MessageSocket):
         self.addr = addr
         self.key = '%s:%d' % addr
         self.serverkey = None
-        self.lastseen = time.time()
+        self.udpaddr = None     # the client's UDP address, see msg_udp_addr
+        self.lastseen = time.monotonic()
         print('[', self.key)
         self.backlinks = WeakValueDictionary()
         if len(serversockets) >= MAX_CONNEXIONS:
@@ -174,7 +180,7 @@ class Connexion(MessageSocket):
         connexions[s] = self
 
     def receive(self):
-        self.lastseen = time.time()
+        self.lastseen = time.monotonic()
         MessageSocket.receive(self)
         if len(self.buffer) > MAX_BUFFER:
             raise OverflowError('message too long')
@@ -202,8 +208,19 @@ class Connexion(MessageSocket):
                                for k in ('time', 'icon', 'iconformat'))
         self.serverinfo.update(info)
 
-    def msg_startserver(self, port, *rest):
+    def msg_startserver(self, port, version=None, *rest):
+        # A server of 4 and up says its protocol version and gets an
+        # answer, then sends its MMSG_INFO if it goes on, or closes the
+        # connection.  An older one sends its MMSG_INFO first and gets no
+        # answer.
         serverkey = '%s:%d' % (self.addr[0], port)
+        if isinstance(version, int):
+            if (serverkey not in metaserver.ServersDict and
+                    len(metaserver.ServersDict) >= MAX_SERVERS):
+                self.sendmsg(message(RMSG_START, START_UNAVAILABLE,
+                                     PROTOCOL_VERSION))
+                return
+            self.sendmsg(message(RMSG_START, START_OK, PROTOCOL_VERSION))
         if self.serverkey and self.serverkey != serverkey:
             metaserver.unpublish(self)
         self.serverkey = serverkey
@@ -213,7 +230,8 @@ class Connexion(MessageSocket):
         metaserver.unpublish(self)
 
     def msg_list(self, *rest):
-        self.s.sendall(message(RMSG_LIST, metaserver.makelist()))
+        self.s.sendall(message(RMSG_LIST, metaserver.makelist(),
+                               PROTOCOL_VERSION))
 
     def msg_route(self, targetkey, *rest):
         key = targetkey.decode('utf-8', 'replace')
@@ -250,36 +268,44 @@ class Connexion(MessageSocket):
         except error:
             drop(self.s, self.disconnect)
 
-    def msg_punch(self, serverkey, pattern, secret, *rest):
+    def msg_punch(self, serverkey, secret, version=None, *rest):
         # a client asks to be introduced to a server, for a UDP connection
         # through their NATs: we know the client's UDP address from its
-        # 'pattern'; the server sends us a 'nonce' from its game port
+        # MMSG_UDP_ADDR on this connection; the server sends us a 'nonce'
+        # from its game port.  An older server, without 'protocol' 4 in its
+        # listing, does not know the probe: no introduction.
         key = serverkey.decode('utf-8', 'replace')
+        addr = self.udpaddr
         try:
             server = metaserver.getserver(key)
         except KeyError:
-            self.sendmsg(message(RMSG_PUNCH, serverkey))
-            return
-        for data, addr in reversed(metaserver.udpdata):
-            if data == pattern:
-                break
-        else:
+            server = None
+        if (server is None or addr is None or
+                not isinstance(server.serverinfo.get('protocol'), int) or
+                server.serverinfo['protocol'] < 4 or
+                not isinstance(secret, int) or not 0 <= secret < 65536 or
+                not isinstance(version, int)):
             self.sendmsg(message(RMSG_PUNCH, serverkey))
             return
         metaserver.forget_old_punches()
         nonce = b'!' + os.urandom(12)
-        metaserver.punches[nonce] = (self, addr, secret, server, time.time())
+        metaserver.punches[nonce] = (self, addr, secret, version, server,
+                                     time.monotonic())
         server.sendmsg(message(RMSG_PUNCH_PROBE, nonce, metaserver.udpport))
 
     def msg_udp_addr(self, pattern, *rest):
-        for data, addr in metaserver.udpdata:
+        # the newest copy: the client sends its pattern again each round
+        for data, addr in reversed(metaserver.udpdata):
             if data == pattern:
                 try:
                     host, port = addr
                     port = int(port)
                 except ValueError:
                     continue
-                self.s.sendall(message(RMSG_UDP_ADDR, host.encode('ascii'), port))
+                self.udpaddr = host, port
+                # and our protocol version: 4 and up introduce
+                self.s.sendall(message(RMSG_UDP_ADDR, host.encode('ascii'),
+                                       port, PROTOCOL_VERSION))
                 return
         else:
             self.s.sendall(message(RMSG_UDP_ADDR))
@@ -456,10 +482,11 @@ def mainloop():
                         e.__class__.__name__, e), file=sys.stderr)
                     if s in connexions:      # not the listening sockets
                         drop(s, close)
-        # connections that never listed a game and say nothing
-        now = time.time()
+        # connections without a listed game that say nothing
+        now = time.monotonic()
         for s, c in list(connexions.items()):
-            if c.serverkey is None and now - c.lastseen > IDLE_TIMEOUT:
+            if (metaserver.ServersDict.get(c.serverkey) is not c and
+                    now - c.lastseen > IDLE_TIMEOUT):
                 drop(s, c.disconnect)
         for s in ewtd:
             if s in serversockets:
@@ -473,24 +500,23 @@ def mainloop():
                     print("-"*60)
 
 
-USAGE = '''usage: metaserver.py [-f] [--port N] [--http N] [--udp N]
+USAGE = '''usage: metaserver.py [-f] [--port N] [--http N]
   -f          detach (run in the background)
-  --port N    TCP port for game servers and clients (default %d)
+  --port N    TCP and UDP port for game servers and clients (default %d)
   --http N    port of the web page listing the games (default %d)
-  --udp N     UDP port (default: the TCP port)
 Clients find it with BUBBROS_METASERVER=host:port:httpport or the Options
 page of the game.''' % (META_SERVER_PORT, META_SERVER_HTTP_PORT)
 
 def parse_args(argv):
     import getopt
     try:
-        opts, args = getopt.getopt(argv, 'fh', ['port=', 'http=', 'udp=', 'help'])
+        opts, args = getopt.getopt(argv, 'fh', ['port=', 'http=', 'help'])
     except getopt.GetoptError as e:
         sys.exit('metaserver.py: %s\n%s' % (e, USAGE))
     if args:
         sys.exit(USAGE)
     result = {'detach': False, 'port': META_SERVER_PORT,
-              'http': META_SERVER_HTTP_PORT, 'udp': None}
+              'http': META_SERVER_HTTP_PORT}
     for key, value in opts:
         if key == '-f':
             result['detach'] = True
@@ -498,20 +524,21 @@ def parse_args(argv):
             print(USAGE)
             sys.exit(0)
         else:
+            if not (value.isdigit() and 0 < int(value) < 65536):
+                sys.exit('metaserver.py: bad port number in %s %s\n%s'
+                         % (key, value, USAGE))
             result[key[2:]] = int(value)
-    if result['udp'] is None:
-        result['udp'] = result['port']
     return result
 
 if __name__ == '__main__':
     args = parse_args(sys.argv[1:])
-    metaserver = MetaServer(args['port'], args['udp'])
+    metaserver = MetaServer(args['port'])
     if args['detach']:
         metaserver.detach()
     try:
         openhttpsocket(args['http'])
-        print('listening to client port tcp %d / http %d / udp %d.' % (
-            args['port'], args['http'], args['udp']))
+        print('listening to client port tcp and udp %d / http %d.' % (
+            args['port'], args['http']))
         sys.stdout.flush()
         mainloop()
     finally:

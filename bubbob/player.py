@@ -817,7 +817,7 @@ class BubPlayer(gamesrv.Player):
         print('Closing position #%d.' % self.pn)
         self.savecaps()
         self.zarkoff()
-        self.keepalive = time.time() + KEEPALIVE
+        self.keepalive = time.monotonic() + KEEPALIVE
         scoreboard()
 
     def sameteam(self, other):
@@ -1067,7 +1067,7 @@ def scoreboard(reset=0, inplace=0, compresslimittime=0):
         else:
             if not p.keepalive:
                 continue
-            if p.keepalive < time.time():
+            if p.keepalive < time.monotonic():
                 p.reset()
                 continue
         if BubPlayer.DisplayPoints is not None:

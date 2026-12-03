@@ -30,5 +30,29 @@ class LogSize(unittest.TestCase):
         self.assertLess(len(data.encode()), 32768)
 
 
+class TimeStamps(unittest.TestCase):
+
+    def test_lines_get_the_time_and_stay_whole(self):
+        import io, threading
+        out = io.StringIO()
+        log = stdlog.TimeStamps(out)
+        def talk(n):
+            for i in range(200):
+                print('thread', n, 'line', i, file=log)
+        threads = [threading.Thread(target=talk, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        print('no end yet', end='', file=log)
+        lines = out.getvalue().split('\n')
+        self.assertEqual(lines.pop(), '')       # what is not ended waits
+        self.assertEqual(len(lines), 800)
+        for line in lines:
+            self.assertRegex(line, r'^\[\d\d:\d\d:\d\d\] thread \d line \d+$')
+        print('', file=log)
+        self.assertTrue(out.getvalue().endswith('] no end yet\n'))
+
+
 if __name__ == '__main__':
     unittest.main()

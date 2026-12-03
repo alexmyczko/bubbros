@@ -6,27 +6,36 @@ UDP_PORT     = 8056
 # This ping protocol is plain text: str here, encoded only at the socket.
 PING_MESSAGE = "pclient-game-ping"
 PONG_MESSAGE = "server-game-pong"
-# Cap the fields so pong answer never exceeds 200 bytes.
+# Cap the fields so that the fields of an older answer stay within 200
+# bytes (what an older client reads); 'meta HOST PORT' may come after.
 DESCR_SIZE   = 120
 EXTRA_SIZE   = 32
+PONG_SIZE    = 512
 
 
 def serverside_ping(only_port=None):
+    # The socket that answers the pings, or None if the port is taken:
+    # pings come to that port only.  The servers and clients of this
+    # machine all bind it, and each gets the broadcast pings (a ping sent
+    # to the machine reaches one of them).
     port = only_port or UDP_PORT
     s = socket(AF_INET, SOCK_DGRAM)
     try:
+        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+        if ('SO_REUSEPORT' in globals() and
+                not sys.platform.startswith('linux')):
+            # (BSD and macOS need it for that)
+            s.setsockopt(SOL_SOCKET, SO_REUSEPORT, 1)
         s.bind(('', port))
         s.setsockopt(SOL_SOCKET, SO_BROADCAST, 1)
         return s
-    except error as e:
-        if only_port is None:
-            s = socket(AF_INET, SOCK_DGRAM)
-            s.bind(('', INADDR_ANY))
-            return s
-        else:
-            return None
+    except error:
+        s.close()
+        return None
 
-def answer_ping(s, descr, addr, extra='', httpport=''):
+def answer_ping(s, descr, addr, extra='', httpport='', meta=None):
+    # 'meta': the (host, port) of the meta-server through which the game
+    # at 'addr' is joined, for a client that answers for its game
     try:
         data, source = s.recvfrom(100)
     except error as e:
@@ -41,12 +50,29 @@ def answer_ping(s, descr, addr, extra='', httpport=''):
                                         addr[0], addr[1],
                                         extra.decode('utf-8', 'ignore'),
                                         httpport)
+        if meta is not None:
+            answer += ':meta %s %d' % meta
         s.sendto(answer.encode('utf-8'), source)
     else:
-        print("unexpected data on UDP port %d by" % UDP_PORT, source, file=sys.stderr)
+        print("unexpected data on UDP port %d by" % s.getsockname()[1],
+              source, file=sys.stderr)
 
+
+def pong_meta(fields):
+    """The meta-server (host, port) that the answer's 'meta' field says
+    the game is joined through, or None: then directly."""
+    for field in fields[6:]:
+        words = field.split()
+        if len(words) == 3 and words[0] == 'meta':
+            try:
+                return words[1], int(words[2])
+            except ValueError:
+                pass
+    return None
 
 def pick(hostlist, delay=1):
+    """((host, port), meta) of the first server that answers: see
+    pong_meta()."""
     s = socket(AF_INET, SOCK_DGRAM)
     s.setsockopt(SOL_SOCKET, SO_BROADCAST, 1)
     for host in hostlist:
@@ -61,7 +87,7 @@ def pick(hostlist, delay=1):
             if not iwtd:
                 break
             try:
-                data, answer_from = s.recvfrom(200)
+                data, answer_from = s.recvfrom(PONG_SIZE)
             except error as e:
                 if e.args[0] != ETIMEDOUT:
                     print('recv:', str(e), file=sys.stderr)
@@ -76,8 +102,15 @@ def pick(hostlist, delay=1):
                     pass
                 else:
                     result = (hostname, port)
-                    print("* Picking %r at" % data[1], result, file=sys.stderr)
-                    return result
+                    meta = pong_meta(data)
+                    if meta is None:
+                        print("* Picking %r at" % data[1], result,
+                              file=sys.stderr)
+                    else:
+                        print("* Picking %r at" % data[1], result,
+                              "through the meta-server %s:%d" % meta,
+                              file=sys.stderr)
+                    return result, meta
             print("got an unexpected answer", data, "from", answer_from, file=sys.stderr)
     print("no server found.", file=sys.stderr)
     raise SystemExit
@@ -105,14 +138,14 @@ def find_servers(hostlist=[('127.0.0.1', None), ('<broadcast>', None)],
                         print('gethostbyname:', str(e), file=sys.stderr)
                 s.sendto(PING_MESSAGE.encode('ascii'), (ipaddr, udpport or UDP_PORT))
                 hostsend, hostrecv = events.setdefault(ipaddr, ([], []))
-                hostsend.append(time.time())
+                hostsend.append(time.monotonic())
             except error as e:
                 print('send:', str(e), file=sys.stderr)
                 continue
-        endtime = time.time() + delay
+        endtime = time.monotonic() + delay
         while gamesrv.recursiveloop(endtime, [s]):
             try:
-                data, answer_from = s.recvfrom(200)
+                data, answer_from = s.recvfrom(PONG_SIZE)
             except error as e:
                 if e.args[0] != ETIMEDOUT:
                     print('recv:', str(e), file=sys.stderr)
@@ -124,7 +157,7 @@ def find_servers(hostlist=[('127.0.0.1', None), ('<broadcast>', None)],
                 ipaddr = answer_from[0]
             else:
                 hostsend, hostrecv = events.setdefault(ipaddr, ([], []))
-                hostrecv.append(time.time())
+                hostrecv.append(time.monotonic())
             data = data.decode('utf-8', 'replace').split(':')
             if len(data) >= 4 and data[0] == PONG_MESSAGE:
                 try:
@@ -145,10 +178,10 @@ def find_servers(hostlist=[('127.0.0.1', None), ('<broadcast>', None)],
                 print("got an unexpected answer from", answer_from, file=sys.stderr)
     servers = {}
     aliases = {}
-    timeout = time.time() + 2.0     # wait for gethostbyaddr() for 2 seconds
+    timeout = time.monotonic() + 2.0     # wait for gethostbyaddr() for 2 seconds
     while replies:
         i = 0
-        now = time.time()
+        now = time.monotonic()
         while i < len(replies):
             hostname, realhostname, port, server, ipaddr = replies[i]
             if realhostname:

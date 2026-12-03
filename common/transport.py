@@ -10,10 +10,7 @@ talks to a Transport and does not know what is underneath:
 
  * NativeTransport   regular TCP and UDP sockets, for the Python clients
                      (the X, Windows, pygame and GTK display drivers) and
-                     the Java applet;
- * BrowserTransport  WebSockets for the stream and a WebRTC data channel
-                     for the datagrams, for the HTML5 client.  It needs
-                     extra packages and lives in html5server.py.
+                     the Java applet.
 
 On the server, the datagrams of all the NativeTransport clients go
 through one UdpEndpoint: the UDP socket on the port number of the game's
@@ -26,16 +23,26 @@ Only the standard library is used here.
 import socket as _socket
 from socket import error
 from select import select
-import errno
+import errno, sys
 from errno import EWOULDBLOCK
 
 # Errors of a datagram socket that concern one datagram or one peer, not
-# the socket: the socket keeps working (ECONNRESET is how Windows reports
-# an ICMP "port unreachable" for an earlier datagram, to any peer).
+# the socket: the socket keeps working (ECONNRESET and ECONNREFUSED are
+# error reports, see below).
 TRANSIENT_UDP_ERRORS = set(getattr(errno, name) for name in
                            ('EWOULDBLOCK', 'EAGAIN', 'ECONNRESET',
                             'ECONNREFUSED', 'EMSGSIZE', 'ETIMEDOUT')
                            if hasattr(errno, name))
+# On reading, an error may be the report (ICMP) of an earlier datagram
+# that did not get there, on some systems (Windows): ECONNRESET for a
+# port where nothing listens, ENETRESET for a time to live that ran out,
+# and the unreachable ones.  It concerns that datagram, not the socket.
+UDP_ERROR_REPORTS = set(getattr(errno, name) for name in
+                        ('ECONNRESET', 'ECONNREFUSED', 'ENETRESET',
+                         'ENETUNREACH', 'EHOSTUNREACH')
+                        if hasattr(errno, name))
+
+UDP_BUFFER = 1 << 20
 
 
 class Transport:
@@ -204,6 +211,11 @@ class NativeTransport(Transport):
         # recv_udp() comes (read by the meta-server's connection thread,
         # which shares 'sock', or an error report on Windows)
         sock.setblocking(0)
+        for option in (_socket.SO_SNDBUF, _socket.SO_RCVBUF):
+            try:
+                sock.setsockopt(_socket.SOL_SOCKET, option, UDP_BUFFER)
+            except error:
+                pass
         self.udpsock = sock
         self.udppeer = peer or self.getpeername()
         self.udp_kind = 'udp'
@@ -258,8 +270,6 @@ class UdpEndpoint:
     so that they come from there: a NAT may only let in what comes from
     where its client sent to.  It also receives what the clients send."""
 
-    SNDBUF = 1 << 20            # the frames of all the clients
-
     def __init__(self, port):
         self.peers = {}         # {address: EndpointPeer}
         s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
@@ -269,7 +279,8 @@ class UdpEndpoint:
             s.close()
             raise
         s.setblocking(0)
-        for level, option, value in [('SOL_SOCKET', 'SO_SNDBUF', self.SNDBUF),
+        for level, option, value in [('SOL_SOCKET', 'SO_SNDBUF', UDP_BUFFER),
+                                     ('SOL_SOCKET', 'SO_RCVBUF', UDP_BUFFER),
                                      ('SOL_IP', 'IP_TOS', 0x10)]:
             try:
                 s.setsockopt(getattr(_socket, level),
@@ -290,10 +301,11 @@ class UdpEndpoint:
             try:
                 data, addr = self.sock.recvfrom(65535)
             except error as e:
-                if e.errno not in TRANSIENT_UDP_ERRORS:
-                    raise
                 if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
                     return
+                if (e.errno not in TRANSIENT_UDP_ERRORS and
+                        e.errno not in UDP_ERROR_REPORTS):
+                    raise
                 continue
             if data[:1] == b'.':
                 yield data, addr
@@ -340,6 +352,8 @@ class EndpointPeer:
             inlet.connect(outlet.getsockname())
             outlet.connect(inlet.getsockname())
             inlet.setblocking(0)
+            outlet.setsockopt(_socket.SOL_SOCKET, _socket.SO_RCVBUF,
+                              UDP_BUFFER)
         except error:
             inlet.close()
             outlet.close()
@@ -349,11 +363,32 @@ class EndpointPeer:
     def feed(self, data):
         try:
             self.inlet.send(data)
-        except error:
-            pass        # full: dropped, as by the network
+        except error as e:
+            # not read for a long time (the game loop reads it)
+            print('UDP datagram from %s:%d dropped: %s'
+                  % (tuple(self.addr[:2]) + (e,)), file=sys.stderr)
 
     def send(self, data):
-        return self.endpoint.sendto(data, self.addr)
+        # A packet of the stream waits for room in the send buffer, as with
+        # a blocking socket (the socket stays non-blocking: other threads
+        # use it too, for the meta-server's handshakes).  A frame does not
+        # wait: the next one replaces it.
+        stream = data[:1] != b'' and 0xE0 <= data[0] <= 0xEF
+        while True:
+            try:
+                return self.endpoint.sendto(data, self.addr)
+            except error as e:
+                # (an unreachable peer, for a while: the stream sends the
+                # packet again, as after a loss)
+                if (e.errno not in TRANSIENT_UDP_ERRORS and
+                        e.errno not in UDP_ERROR_REPORTS):
+                    raise
+                if stream and e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    select([], [self.endpoint], [])
+                    continue
+                print('UDP datagram to %s:%d dropped: %s'
+                      % (tuple(self.addr[:2]) + (e,)), file=sys.stderr)
+                return 0
 
     def recv(self, bufsize):
         return self.outlet.recv(bufsize)
@@ -375,36 +410,6 @@ class EndpointPeer:
             del self.endpoint.peers[self.addr]
         self.inlet.close()
         self.outlet.close()
-
-
-class BroadcastTransport(Transport):
-    """Datagrams only, to everybody on the local network: the frames
-    for all the clients that asked for them with MSG_BROADCAST_PORT."""
-
-    kind = 'broadcast'
-    udp_kind = 'broadcast'
-
-    def __init__(self, port):
-        self.port = port
-        self.udpsock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-        try:
-            self.udpsock.setsockopt(_socket.SOL_SOCKET,
-                                    _socket.SO_BROADCAST, 1)
-        except error:
-            self.udpsock.close()
-            raise
-
-    def send_udp(self, data):
-        return self.udpsock.sendto(data, ('<broadcast>', self.port))
-
-    def fileno(self):
-        return self.udpsock.fileno()
-
-    def getsockname(self):
-        return ('', self.port)
-
-    def close(self):
-        self.udpsock.close()
 
 
 def gettransport(conn, **kwds):

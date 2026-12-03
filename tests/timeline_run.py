@@ -24,7 +24,6 @@ def free_port():
     return port
 
 import msgstruct
-msgstruct.PORTS['LISTEN'] = free_port()
 msgstruct.PORTS['HTTP'] = free_port()
 
 mode, seed, nframes = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])

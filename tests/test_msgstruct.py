@@ -23,8 +23,14 @@ class TestMessage(unittest.TestCase):
         self.roundtrip(msgstruct.MSG_PING)
 
     def test_small_and_large_ints(self):
-        # 0..255 travel as one byte ('B'), anything else as 'l'
+        # 0..255 travel as one byte ('B'), the rest of 32 bits as 'l'
         self.roundtrip(msgstruct.MSG_DEF_ICON, 0, 255, 256, -1, 2**31 - 1)
+
+    def test_ints_beyond_32_bits(self):
+        # e.g. a time after January 2038 (the meta-server's listing)
+        for v in (2**31, 2**33 + 5, -2**31 - 1):
+            self.roundtrip(msgstruct.MSG_PING, v)
+        self.roundtrip(msgstruct.MSG_PING, 2**31 - 1, -2**31)
 
     def test_bytes_values(self):
         self.roundtrip(msgstruct.MSG_DEF_BITMAP, 7, b'\x00\xff' * 300, b'')

@@ -106,6 +106,13 @@ precedence:
 
     BUBBROS_METASERVER=meta.example.org python3 BubBob.py
 
+To host a game for players on the Internet, they must reach its game
+port, which is chosen at random unless you fix it: `--port LISTEN=N` for
+bb.py, or "Game server port" on the Options page. Open that port on your
+router for both TCP and UDP. A game listed on a meta-server can often be
+joined through it even without that. Games on your local network are
+found through UDP port 8056.
+
 To run your own meta-server:
 
     python3 metaserver/metaserver.py [--port 8055] [--http 8050]

@@ -14,7 +14,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'common')]
 
 import transport
-from transport import Transport, NativeTransport, BroadcastTransport
+from transport import Transport, NativeTransport
 import gamesrv
 from msgstruct import *
 
@@ -122,23 +122,24 @@ class Others(unittest.TestCase):
     def test_base_class_has_no_datagrams(self):
         self.assertRaises(socket.error, Transport().open_udp, 1)
 
-    def test_broadcast(self):
-        t = BroadcastTransport(18999)
-        self.addCleanup(t.close)
-        self.assertEqual(t.getsockname(), ('', 18999))
-        self.assertEqual(t.udp_kind, 'broadcast')
-
 
 class Endpoint(unittest.TestCase):
     """The server's one UDP socket (UdpEndpoint), on the game's port."""
 
     def setUp(self):
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.bind(('127.0.0.1', 0))
+        # a port free for both (one free for TCP may be taken for UDP)
+        while True:
+            self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.listener.bind(('127.0.0.1', 0))
+            self.port = self.listener.getsockname()[1]
+            try:
+                self.endpoint = transport.UdpEndpoint(self.port)
+            except OSError:
+                self.listener.close()
+                continue
+            break
         self.listener.listen(4)
         self.addCleanup(self.listener.close)
-        self.port = self.listener.getsockname()[1]
-        self.endpoint = transport.UdpEndpoint(self.port)
         self.addCleanup(self.endpoint.close)
 
     def connect(self):
@@ -183,6 +184,48 @@ class Endpoint(unittest.TestCase):
             server.send_udp(b'frame')
             iwtd, owtd, ewtd = select.select([client.udpsock], [], [], 2)
             self.assertEqual(client.recv_udp(65535), b'frame')
+
+    def trial_client(self, server):
+        c = gamesrv.Client.__new__(gamesrv.Client)
+        c.transport = server
+        c.msgl = []
+        c.udp_trial = None
+        return c
+
+    def test_udp_trial(self):
+        # frames in the TCP stream: a trial sends them over UDP too, for
+        # UDP_TRIAL_TIME, to where the client's token comes from, then
+        # says how many bytes it sent
+        client, server = self.connect()
+        host, port = client.bind_udp()
+        c = self.trial_client(server)
+        self.addCleanup(setattr, gamesrv, 'NOW', getattr(gamesrv, 'NOW', 0))
+        gamesrv.NOW = 100.0
+        server.learn_udp_peer(('127.0.0.1', 1))     # from before: forgotten
+        c.udp_trial_start(port)
+        for i in range(3):
+            c.udp_trial_frame(b'frame%d' % i)
+        got = []
+        while select.select([client.udpsock], [], [], 1)[0]:
+            got.append(client.recv_udp(65535))
+            if len(got) == 3:
+                break
+        self.assertEqual(got, [b'frame0', b'frame1', b'frame2'])
+        self.assertEqual(c.msgl, [])
+        gamesrv.NOW += gamesrv.UDP_TRIAL_TIME
+        c.udp_trial_frame(b'late')
+        self.assertEqual(c.msgl, [message(MSG_UDP_TRIAL, 18)])
+        self.assertIsNone(c.udp_trial)
+
+    def test_udp_trial_without_endpoint(self):
+        # a server without its game UDP port (a socket per client): no
+        # trial, said at once
+        client, server = self.connect()
+        server.endpoint = None
+        c = self.trial_client(server)
+        c.udp_trial_start(4321)
+        self.assertEqual(c.msgl, [message(MSG_UDP_TRIAL, 0)])
+        self.assertIsNone(c.udp_trial)
 
     def test_udp_datagram(self):
         # gamesrv.udp_datagram(): which client a datagram is from
@@ -243,8 +286,12 @@ class Endpoint(unittest.TestCase):
                 raise self.errors.pop(0)
         real = self.endpoint.sock
         self.addCleanup(setattr, self.endpoint, 'sock', real)
-        # an ICMP error report (Windows), then nothing more to read
+        # ICMP error reports (Windows: one for a datagram whose time to
+        # live ran out, too), then nothing more to read
         self.endpoint.sock = Sock([ConnectionResetError(errno.ECONNRESET, ''),
+                                   OSError(errno.ENETRESET, ''),
+                                   OSError(errno.EHOSTUNREACH, ''),
+                                   OSError(errno.ENETUNREACH, ''),
                                    OSError(errno.EMSGSIZE, ''),
                                    BlockingIOError(errno.EWOULDBLOCK, '')])
         self.assertEqual(list(self.endpoint.datagrams()), [])
@@ -292,6 +339,49 @@ class Peers(unittest.TestCase):
         self.remote.settimeout(1)
         self.assertEqual(self.remote.recv(100), b'\xe2back')  # connected:
         # it only accepts what comes from the game port
+
+    def full(self, failures, code=errno.EAGAIN):
+        # the game port's socket, whose first sendto() calls fail
+        real = self.endpoint.sock
+        class Full:
+            left = failures
+            def sendto(self, data, addr):
+                if Full.left:
+                    Full.left -= 1
+                    raise OSError(code, os.strerror(code))
+                return real.sendto(data, addr)
+            def fileno(self):
+                return real.fileno()
+        self.endpoint.sock = Full()
+        self.addCleanup(setattr, self.endpoint, 'sock', real)
+
+    def test_stream_waits_when_full(self):
+        # a packet of the stream over UDP waits for room in the send buffer
+        self.full(3)
+        self.assertEqual(self.peer.send(b'\xe2stream'), 7)
+        self.remote.settimeout(1)
+        self.assertEqual(self.remote.recv(100), b'\xe2stream')
+
+    def test_frame_dropped_when_full(self):
+        # a frame does not wait: the next one replaces it
+        self.full(1)
+        self.assertEqual(self.peer.send(b'\x80frame'), 0)
+        self.remote.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            self.remote.recv(100)
+
+    def test_stream_dropped_on_an_error_report(self):
+        # an error that is not a full buffer: the stream sends it again
+        for code in (errno.ECONNREFUSED, errno.ENETUNREACH,
+                     errno.EHOSTUNREACH):
+            self.full(1, code)
+            with mock.patch('sys.stderr'):
+                self.assertEqual(self.peer.send(b'\xe2stream'), 0, code)
+
+    def test_send_error(self):
+        self.full(1, errno.EBADF)
+        with self.assertRaises(OSError):
+            self.peer.send(b'\xe2closed')
 
     def test_close(self):
         self.peer.close()
@@ -365,19 +455,109 @@ class GameSockets(unittest.TestCase):
         self.addCleanup(u.close)
         self.assertEqual(s.getsockname()[1], u.getsockname()[1])
 
-    def test_udp_port_taken(self):
-        # a fixed port: the game still runs, without its UdpEndpoint
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        probe.bind(('', 0))
-        port = probe.getsockname()[1]
-        probe.close()
+    def free_port(self):
+        # a number free for both (one free for TCP may be taken for UDP)
+        while True:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(('', 0))
+            port = probe.getsockname()[1]
+            probe.close()
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.bind(('', port))
+            except OSError:
+                continue
+            finally:
+                probe.close()
+            return port
+
+    def test_fixed_udp_port_taken(self):
+        # a fixed port must be free for both: the server stops, and
+        # leaves the TCP port free
+        port = self.free_port()
         taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         taken.bind(('', port))
         self.addCleanup(taken.close)
-        s, u = gamesrv.opengamesockets(port)
+        with self.assertRaisesRegex(OSError, 'game port %d for UDP' % port):
+            gamesrv.opengamesockets(port)
+        again = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(again.close)
+        again.bind(('', port))
+
+    def test_fixed_tcp_port_taken(self):
+        taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        taken.bind(('', 0))
+        taken.listen(1)
+        self.addCleanup(taken.close)
+        port = taken.getsockname()[1]
+        with self.assertRaisesRegex(OSError, 'game port %d for TCP' % port):
+            gamesrv.opengamesockets(port)
+
+    def test_number_taken_for_udp(self):
+        # the next number free for both is taken
+        real = gamesrv.UdpEndpoint
+        failed = []
+        def endpoint(port):
+            if len(failed) < 2:
+                failed.append(port)
+                raise OSError(errno.EADDRINUSE, 'taken')
+            return real(port)
+        with mock.patch.object(gamesrv, 'UdpEndpoint', endpoint):
+            s, u = gamesrv.opengamesockets(0)
+        self.addCleanup(s.close)
+        self.addCleanup(u.close)
+        self.assertEqual(len(failed), 2)
+        self.assertEqual(s.getsockname()[1], u.getsockname()[1])
+        for port in failed:     # the TCP sockets of the tries are closed
+            again = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(again.close)
+            again.bind(('', port))
+
+    def test_no_number_free_for_both(self):
+        # the game runs, without its UDP port
+        def endpoint(port):
+            raise OSError(errno.EADDRINUSE, 'taken')
+        with mock.patch.object(gamesrv, 'UdpEndpoint', endpoint), \
+             mock.patch('sys.stderr'):
+            s, u = gamesrv.opengamesockets(0)
         self.addCleanup(s.close)
         self.assertIsNone(u)
-        self.assertEqual(s.getsockname()[1], port)
+
+    def test_server_stops(self):
+        # bb.py with a fixed port that is taken: one line, exit status 1
+        import subprocess
+        port = self.free_port()
+        taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        taken.bind(('', port))
+        self.addCleanup(taken.close)
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            os.pardir)
+        p = subprocess.run([sys.executable,
+                            os.path.join(root, 'bubbob', 'bb.py'),
+                            '--port', 'LISTEN=%d' % port,
+                            os.path.join(root, 'bubbob', 'levels',
+                                         'Levels.bin')],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('bb.py: cannot open the game port %d for UDP' % port,
+                      p.stderr)
+        self.assertNotIn('Traceback', p.stderr)
+
+
+class FrameClock(unittest.TestCase):
+
+    def test_clock_set_back(self):
+        # the system's clock set back an hour: the next frame is still
+        # due within a frame's time, not an hour later
+        game = gamesrv.Game.__new__(gamesrv.Game)
+        game.pendingclients = []
+        game.FnFrame = lambda: 0.04
+        game.sendudpdata = lambda: None
+        game.nextframe = 0.0         # long due: set to the clock
+        self.assertLessEqual(game.mainstep(), 0.04)
+        back = time.time() - 3600
+        with mock.patch.object(gamesrv, 'time', lambda: back):
+            self.assertLessEqual(game.mainstep(), 0.04)
 
 
 class FakeTransport(Transport):
@@ -432,7 +612,6 @@ class FakeGame:
     width = 100
     height = 50
     backcolor = 0
-    broadcast_port = None
     FnKeys = []
 
     def FnPlayers(self):
@@ -458,7 +637,7 @@ class GameServerClient(unittest.TestCase):
         self.addCleanup(restore)
         gamesrv.game = FakeGame()
         gamesrv.bitmaps.clear()
-        gamesrv.NOW = time.time()
+        gamesrv.NOW = time.monotonic()
         self.t = FakeTransport()
         self.c = gamesrv.Client(self.t, ('fake', 1))
         self.addCleanup(lambda: self.c.transport and self.c.disconnect())
@@ -478,13 +657,13 @@ class GameServerClient(unittest.TestCase):
         return result
 
     def ready(self):
-        self.c.emit(b'', None)      # the rest of the initial data
+        self.c.emit(b'')      # the rest of the initial data
         self.c.receive(message(CMSG_PING))
-        self.c.emit(b'', None)      # the answer
+        self.c.emit(b'')      # the answer
         self.stream()
 
     def test_welcome_goes_through_the_transport(self):
-        self.c.emit(b'', None)
+        self.c.emit(b'')
         data = self.stream()
         self.assertTrue(data.startswith(MSG_WELCOME + b'Test\n'), data)
         self.assertIn(gamesrv.game.deffieldmsg(), data)
@@ -493,8 +672,26 @@ class GameServerClient(unittest.TestCase):
         self.ready()
         self.c.receive(message(CMSG_UDP_PORT, 12345))
         self.assertEqual(self.t.udp_port, 12345)
-        self.c.emit(b'sprites', None)
+        self.c.emit(b'sprites')
         self.assertEqual(self.t.datagrams, [b'sprites'])
+
+    def test_newer_fields_of_a_key_are_ignored(self):
+        # a key press with a field a later client may add: the key is
+        # taken, and the client stays
+        c = gamesrv.SimpleClient(FakeTransport(), ('fake', 2))
+        self.addCleanup(lambda: c.transport and c.disconnect())
+        pressed = []
+        class Player:
+            def kLeft(self):
+                pressed.append('left')
+            def _playerleaves(self):
+                pass
+        c.players[0] = Player()
+        gamesrv.game.FnKeys = [('left', [], 'kLeft')]
+        self.addCleanup(delattr, gamesrv.game, 'FnKeys')
+        c.receive(message(CMSG_KEY, 0, 0, 99))
+        self.assertEqual(pressed, ['left'])
+        self.assertIn(c, gamesrv.clients)
 
     def test_a_host_from_the_client_is_ignored(self):
         # an older client sends a host too: the frames still go to the
@@ -502,7 +699,7 @@ class GameServerClient(unittest.TestCase):
         self.ready()
         self.c.receive(message(CMSG_UDP_PORT, 12345, b'203.0.113.9'))
         self.assertEqual(self.t.udp_port, 12345)
-        self.c.emit(b'sprites', None)
+        self.c.emit(b'sprites')
         self.assertEqual(self.t.datagrams, [b'sprites'])
 
     def pings(self, seconds, step=0.05):
@@ -511,7 +708,7 @@ class GameServerClient(unittest.TestCase):
         end = gamesrv.NOW + seconds
         while gamesrv.NOW < end:
             gamesrv.NOW += step
-            self.c.emit(b'', None)
+            self.c.emit(b'')
             for values in self.messages():
                 if values[0] == MSG_PING:
                     result.append((gamesrv.NOW,) + tuple(values[1:]))
@@ -530,21 +727,17 @@ class GameServerClient(unittest.TestCase):
         for got, want in zip(spacings, expected):
             self.assertAlmostEqual(got, want, delta=0.051)
 
-    def test_broadcast_clients_get_0(self):
+    def test_no_broadcast(self):
+        # the server offers no frames by LAN broadcast
         self.ready()
-        gamesrv.broadcast_clients[self.c] = 1
-        self.addCleanup(gamesrv.broadcast_clients.pop, self.c, None)
-        self.c.udpsockcounter = 5000
-        pings = self.pings(20)
-        self.assertTrue(pings)
-        self.assertEqual({p[1:] for p in pings}, {(0,)})
+        self.assertNotIn(MSG_BROADCAST_PORT, [v[0] for v in self.messages()])
 
     def test_frames_in_the_stream(self):
         import zlib
         self.ready()
         self.c.receive(message(CMSG_UDP_PORT, MSG_INLINE_FRAME))
         self.assertTrue(self.t.low_delay)
-        self.c.emit(b'sprites', None)
+        self.c.emit(b'sprites')
         self.assertEqual(self.t.datagrams, [])
         frames = [values[1] for values in self.messages()
                   if values[0] == MSG_INLINE_FRAME]
@@ -557,15 +750,39 @@ class GameServerClient(unittest.TestCase):
         self.t.can_open_udp = False
         self.c.receive(message(CMSG_UDP_PORT, 12345))
         self.c.last_ping = 0        # long ago
-        self.c.emit(b'sprites', None)
-        self.c.emit(b'sprites', None)
+        self.c.emit(b'sprites')
+        self.c.emit(b'sprites')
         self.assertEqual(self.t.datagrams, [])
         # the client is told that it missed everything, in a message
         # that still fits (it then asks for the frames in the stream)
         self.assertIn((MSG_PING, 0x7FFFFFFF, 1023), self.messages())
 
+    def test_server_says_its_version(self):
+        # to a client of 4 and up only: an older one shows "?" for a
+        # message it does not know
+        self.ready()
+        self.messages()
+        self.c.receive(message(CMSG_HELLO, 3))
+        self.c.emit(b'')
+        self.assertNotIn(MSG_HELLO, [v[0] for v in self.messages()])
+        self.c.receive(message(CMSG_HELLO, 4))
+        self.c.emit(b'')
+        self.assertIn((MSG_HELLO, PROTOCOL_VERSION), self.messages())
+
+    def test_client_says_its_join(self):
+        # a v4 client's join secret goes to the hooks (the meta-server's
+        # client stops the join's other ways); an older client says none
+        said = []
+        gamesrv.joined_hooks.append(said.append)
+        self.addCleanup(gamesrv.joined_hooks.remove, said.append)
+        self.ready()
+        self.c.receive(message(CMSG_HELLO, 3, 4321))
+        self.c.receive(message(CMSG_HELLO, 4))
+        self.c.receive(message(CMSG_HELLO, 4, 4321))
+        self.assertEqual(said, [4321])
+
     def test_input_and_disconnect(self):
-        self.t.w.send(message(CMSG_PROTO_VERSION, 3))
+        self.t.w.send(message(CMSG_HELLO, 3))
         self.c.input_handler()
         self.assertEqual(self.c.proto, 3)
         self.t.w.close()
@@ -578,12 +795,12 @@ class GameServerClient(unittest.TestCase):
     def test_silent_stream_over_udp_disconnects(self):
         # a stream over UDP reports a peer that is gone with
         # check_silence(); a TCP stream has none
-        self.c.emit(b'', None)
+        self.c.emit(b'')
         self.assertIn(self.c, gamesrv.clients)
         def silent():
             raise socket.error("peer not responding, timing out")
         self.t.check_silence = silent
-        self.c.emit(b'', None)
+        self.c.emit(b'')
         self.assertIsNone(self.c.transport)
         self.assertTrue(self.t.closed)
         self.assertNotIn(self.c, gamesrv.clients)

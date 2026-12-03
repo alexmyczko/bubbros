@@ -43,6 +43,8 @@ def parse_cmdline(argv):
         print('  -m   --metaserver connect with the help of the Internet server list (set', file=sys.stderr)
         print('                    it with BUBBROS_METASERVER=host[:port[:httpport]])', file=sys.stderr)
         print('                      (list servers with Client.py -m)', file=sys.stderr)
+        print('       --metaserver=host[:port[:httpport]]', file=sys.stderr)
+        print('                    the same, with this meta-server', file=sys.stderr)
         print('  -t   --tcp        for slow or proxy connections', file=sys.stderr)
         print('  -u   --udp        for fast direct connections', file=sys.stderr)
         print('                      (default is to autodetect tcp or udp)', file=sys.stderr)
@@ -58,6 +60,25 @@ def parse_cmdline(argv):
             info.printline(sys.stderr)
         print(file=sys.stderr)
         sys.exit(2)
+
+    # --metaserver=ADDRESS: -m, with this meta-server instead of the one
+    # set (the environment variable or the Options page)
+    metaaddr = None
+    for i, arg in enumerate(argv):
+        if arg == '--':
+            break
+        if arg.startswith('--metaserver='):
+            from metaserver import metaclient
+            try:
+                metaaddr = metaclient.parse_address(arg.split('=', 1)[1])
+            except ValueError as e:
+                print('Client.py: %s' % e, file=sys.stderr)
+                print(file=sys.stderr)
+                usage()
+            if metaaddr is None:
+                usage()
+            argv = argv[:i] + ['-m'] + argv[i+1:]
+            break
 
     shortopts = 'd:s:htum'
     longopts = ['display=', 'sound=', 'music=', 'help', 'tcp', 'udp',
@@ -94,18 +115,19 @@ def parse_cmdline(argv):
             metaserver = 1
         elif key == '--port':
             import common.msgstruct
-            try:
-                portname, value = value.split('=')
-                if portname == 'UDP':
-                    portname = 'CLIENT'
-                elif portname == 'TCP':
-                    portname = 'BACK'
-            except ValueError:
-                portname = 'CLIENT'
-            try:
-                common.msgstruct.PORTS[portname] = int(value)
-            except ValueError:
-                usage()
+            portname, sep, portvalue = value.partition('=')
+            if not sep:
+                portname, portvalue = 'UDP', value
+            if portname not in ('UDP', 'TCP'):
+                print('Client.py: unknown port type in --port %s (UDP or TCP)'
+                      % value, file=sys.stderr)
+                sys.exit(2)
+            if not portvalue.isdigit() or not 0 < int(portvalue) < 65536:
+                print('Client.py: bad port number in --port %s' % value,
+                      file=sys.stderr)
+                sys.exit(2)
+            portname = {'UDP': 'CLIENT', 'TCP': 'BACK'}[portname]
+            common.msgstruct.PORTS[portname] = int(portvalue)
         elif key == '--cfg':
             extraopts['cfgfile'] = value
         elif key in ('-h', '--help'):
@@ -114,13 +136,17 @@ def parse_cmdline(argv):
             extraopts[key] = value
     mode = driver, sound, extraopts
 
+    import common.msgstruct
+    if common.msgstruct.PORTS.get('CLIENT'):
+        bindudpport(common.msgstruct.PORTS['CLIENT'])
+
     if metaserver:
         if len(args) == 0:
-            metalist()
+            metalist(metaaddr)
             sys.exit(0)
         elif len(args) != 1 or ':' not in args[0]:
             usage()
-        return metaconnect(args[0]), mode
+        return metaconnect(args[0], metaaddr), mode
 
     if args:
         if len(args) > 1:
@@ -129,7 +155,7 @@ def parse_cmdline(argv):
         if len(hosts) == 1:
             host, = hosts
             from common import hostchooser
-            server = hostchooser.pick([host] * 5)
+            return lanconnect(hostchooser.pick([host] * 5)), mode
         elif len(hosts) == 2:
             host, port = hosts
             try:
@@ -142,8 +168,15 @@ def parse_cmdline(argv):
         return directconnect(server), mode
 
     from common import hostchooser
-    server = hostchooser.pick(UdpLookForServer * 3)
-    return directconnect(server), mode
+    return lanconnect(hostchooser.pick(UdpLookForServer * 3)), mode
+
+def lanconnect(picked):
+    # a game found on the local network: directly, or through the
+    # meta-server that the client which answered for it joined through
+    server, meta = picked
+    if meta is None:
+        return directconnect(server)
+    return metaconnect('%s:%d' % server, meta)
 
 def buildcolors():
     # the colored images, as the server builds them: the client finds
@@ -157,28 +190,53 @@ def buildcolors():
         except Exception as e:
             print('cannot build the colored images:', e, file=sys.stderr)
 
+def bindudpport(port):
+    # the fixed UDP port, bound now: the join and then the frames use
+    # this socket (see PORTS['*udpsock*'] in metaclient.py and pclient.py)
+    from socket import socket, AF_INET, SOCK_DGRAM, error
+    import common.msgstruct
+    s = socket(AF_INET, SOCK_DGRAM)
+    try:
+        s.bind(('', port))
+    except error as e:
+        s.close()
+        print("*** cannot use UDP port %d: %s" % (port, e), file=sys.stderr)
+        sys.exit(1)
+    common.msgstruct.PORTS['*udpsock*'] = s, ('', port)
+
 def directconnect(sockaddr):
     buildcolors()
-    print("connecting to %s:%d..." % sockaddr)
-    from socket import socket, AF_INET, SOCK_STREAM
+    print("connecting to %s:%d..." % sockaddr, file=sys.stderr)
+    from socket import socket, AF_INET, SOCK_STREAM, error
+    from metaserver.metaclient import JOIN_TIMEOUT
     s = socket(AF_INET, SOCK_STREAM)
-    s.connect(sockaddr)
+    try:
+        # as long as a join through the meta-server, not the system's
+        # time-out (about 127 s on Linux, 21 s on Windows)
+        s.settimeout(JOIN_TIMEOUT)
+        s.connect(sockaddr)
+        s.settimeout(None)
+    except error as e:
+        print("*** cannot connect to %s:%d: %s" % (sockaddr + (e,)),
+              file=sys.stderr)
+        sys.exit(1)
+    print("connected: direct TCP", file=sys.stderr)
     return s, s.getpeername()
 
-def metaconnect(metaaddr):
+def metaconnect(serverkey, metaserver=None):
     buildcolors()
     from metaserver import metaclient
     import common.msgstruct
     port = common.msgstruct.PORTS.get('BACK')
-    s = metaclient.meta_connect(metaaddr, port)
+    s = metaclient.meta_connect(serverkey, port, metaserver)
     if s is None:
         sys.exit(1)        # meta_connect() said why
     sockaddr = s.getpeername()
     return s, sockaddr
 
-def metalist():
+def metalist(metaaddr=None):
     from metaserver import metaclient
-    metaclient.print_server_list()
+    metaclient.print_server_list(metaaddr)
 
 def main():
     (s, sockaddr), mode = parse_cmdline(sys.argv[1:])

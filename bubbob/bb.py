@@ -53,7 +53,8 @@ class BubBobGame(gamesrv.Game):
         self.extralife  = extralife
         self.autoreset  = autoreset
         self.metaserver = metaserver
-        self.metastatus = None     # 'listed', 'unreachable' or 'unset'
+        self.metastatus = None     # 'listed', 'unset', 'refused', 'unavailable',
+                                   # 'unreachable', 'noanswer', 'notmeta', 'outofdate'
         self.f_monsters = monsters
         self.updatemetaserver()
         levelsname, ext = os.path.splitext(os.path.basename(levelfile))
@@ -242,13 +243,9 @@ def parse_cmdline(argv):
         print('  -i   --infinite      restart the server at the end of the game', file=sys.stderr)
         print('       --debug         Ctrl-C during a game opens pdb, then restarts the board', file=sys.stderr)
         print('                         (without it, Ctrl-C stops the server)', file=sys.stderr)
-        print('  --port LISTEN=#      tcp and udp, the game server (default: chosen by the', file=sys.stderr)
-        print('                         system)', file=sys.stderr)
-        print('  --port HTTP=#        tcp, the http server (default: 8000 or next free one)', file=sys.stderr)
-        print('  --port BROADCAST=#   udp, the port on the clients where the frames are sent', file=sys.stderr)
-        print('                         by broadcast on a local network (default: random', file=sys.stderr)
-        print('                         in 18000-18999)', file=sys.stderr)
+        print('  --port LISTEN=#      tcp and udp, the game server, both must be free', file=sys.stderr)
         print('                         (default: chosen by the system)', file=sys.stderr)
+        print('  --port HTTP=#        tcp, the http server (default: 8000 or next free one)', file=sys.stderr)
         print('  -h   --help          display this text', file=sys.stderr)
         #print >> sys.stderr, '  -rxxx record the game in file xxx'
         sys.exit(1)
@@ -305,10 +302,14 @@ def parse_cmdline(argv):
         elif key == '--debug':
             BubBobGame.Debug = 1
         elif key == '--port':
-            portname, portvalue = value.split('=')
-            portvalue = int(portvalue)
+            portname, _, portvalue = value.partition('=')
+            if portname not in ('LISTEN', 'HTTP', 'PING'):
+                sys.exit('bb.py: unknown port type in --port %s (LISTEN '
+                         'or HTTP)' % value)
+            if not portvalue.isdigit() or not 0 < int(portvalue) < 65536:
+                sys.exit('bb.py: bad port number in --port %s' % value)
             import msgstruct
-            msgstruct.PORTS[portname] = portvalue
+            msgstruct.PORTS[portname] = int(portvalue)
         elif key == '--makeimages':
             import images
             sys.exit(0)
@@ -320,7 +321,11 @@ def parse_cmdline(argv):
             sys.exit(1)
         levelfile = os.path.abspath(args[0])
         os.chdir(LOCALDIR)
-        BubBobGame(levelfile, **options)
+        try:
+            BubBobGame(levelfile, **options)
+        except OSError as e:    # e.g. a fixed port that is taken
+            print('bb.py: %s' % e, file=sys.stderr)
+            sys.exit(1)
     else:
         if options:
             print('bb.py: command-line options ignored', file=sys.stderr)

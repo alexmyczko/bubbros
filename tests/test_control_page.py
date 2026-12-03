@@ -116,6 +116,19 @@ class Launch(unittest.TestCase):
         self.assertRaises(HTTPRequestError, httppages.PageServer.startgame,
                           pages)
 
+    def test_game_port_taken(self):
+        # the page says why the game cannot start (see opengamesockets())
+        class Game:
+            def FnListBoards():
+                return [('Levels', 'levels/Levels.bin')]
+            FnListBoards = staticmethod(FnListBoards)
+            def __init__(self, *args, **kwds):
+                raise OSError('cannot open the game port 8001 for UDP')
+        pages = FakePages({'file': 'levels/Levels.bin'})
+        pages.Game = Game
+        with self.assertRaisesRegex(HTTPRequestError, 'game port 8001'):
+            httppages.PageServer.startgame(pages)
+
 
 class OneWindow(unittest.TestCase):
 
@@ -164,6 +177,32 @@ class OneWindow(unittest.TestCase):
         self.assertRaises(ChildProcessError, os.waitpid, window.pid, 0)
 
 
+class JoinThroughMetaServer(unittest.TestCase):
+    """A local game that a client here joined through a meta-server (its
+    answer to the ping says which): joined through that meta-server."""
+
+    setUp = OneWindow.setUp
+
+    def test_meta_server_of_the_answer(self):
+        pages = FakePages({})
+        pages.metaserverpage = lambda headers: 'http://meta.example/?x=1'
+        httppages.PageServer.joinloader(
+            pages, {}, host=['203.0.113.7'], port=['8000'],
+            meta=['meta.example.org:8055'])
+        args, = self.launched
+        self.assertEqual(args[1:2], ['--metaserver=meta.example.org:8055'])
+        self.assertNotIn('-m', args)
+        self.assertEqual(args[-1], '203.0.113.7:8000')
+
+    def test_bad_meta_server(self):
+        pages = FakePages({})
+        for bad in ('x y:8055', 'meta.example.org', 'meta.example.org:x'):
+            self.assertRaises(HTTPRequestError, httppages.PageServer.joinloader,
+                              pages, {}, host=['203.0.113.7'], port=['8000'],
+                              meta=[bad])
+        self.assertEqual(self.launched, [])
+
+
 class StopClosesWindow(unittest.TestCase):
 
     def test_stop_closes_the_game_window(self):
@@ -210,6 +249,85 @@ class TempFiles(unittest.TestCase):
         self.assertEqual(mode, 0o700)
         self.assertTrue(os.path.basename(os.path.dirname(path))
                         .startswith('bub-n-bros-'))
+
+
+class Ports(unittest.TestCase):
+    """--port: a port type that does not exist, or a bad number, is an
+    error that says so, on the command line and on the Options page."""
+
+    def run_script(self, script, *args):
+        import subprocess
+        return subprocess.run([sys.executable, os.path.join(ROOT, *script)]
+                              + list(args), capture_output=True, text=True,
+                              timeout=30)
+
+    def test_server(self):
+        for arg, says in [('BROADCAST=18000', 'unknown port type'),
+                          ('LISTEN=x', 'bad port number'),
+                          ('HTTP=70000', 'bad port number'),
+                          ('PING=0', 'bad port number')]:
+            p = self.run_script(('bubbob', 'bb.py'), '--port', arg,
+                                'levels/Levels.bin')
+            self.assertEqual(p.returncode, 1, arg)
+            self.assertIn('bb.py: %s in --port %s' % (says, arg), p.stderr)
+            self.assertNotIn('Traceback', p.stderr)
+
+    def test_client(self):
+        for arg, says in [('LISTEN=8000', 'unknown port type'),
+                          ('UDP=x', 'bad port number'),
+                          ('TCP=0', 'bad port number'), ('99999', 'bad port number')]:
+            p = self.run_script(('display', 'Client.py'), '--port', arg,
+                                '127.0.0.1:1')
+            self.assertEqual(p.returncode, 2, arg)
+            self.assertIn('Client.py: %s in --port %s' % (says, arg),
+                          p.stderr)
+            self.assertNotIn('connecting to', p.stderr)
+
+    def test_page_gives_the_client_its_ports_only(self):
+        pages = FakePages({'port_CLIENT': '40123', 'port_BACK': '40124',
+                           'port_LISTEN': '8000', 'port_HTTP': '8001'})
+        args = pages.buildclientoptions()
+        ports = [args[i + 1] for i, a in enumerate(args) if a == '--port']
+        self.assertEqual(sorted(ports), ['TCP=40124', 'UDP=40123'])
+
+    def test_page_bad_client_port(self):
+        for value in ('abc', '0', '70000'):
+            with self.subTest(value=value):
+                pages = FakePages({'port_CLIENT': value})
+                self.assertRaises(HTTPRequestError, pages.buildclientoptions)
+
+    def test_page_server_ports(self):
+        import msgstruct
+        saved = dict(msgstruct.PORTS)
+        def restore():
+            msgstruct.PORTS.clear()
+            msgstruct.PORTS.update(saved)
+        self.addCleanup(restore)
+        pages = FakePages({'port_LISTEN': '8100', 'port_HTTP': 'x',
+                           'port_CLIENT': '40123'})
+        pages.cmdlineports = {}
+        self.assertRaises(HTTPRequestError,
+                          httppages.PageServer.reloadports, pages)
+        self.assertEqual(msgstruct.PORTS, {'LISTEN': 8100})
+
+
+class DataChannel(unittest.TestCase):
+    """The Options page's choice for the frames: always over UDP (-u),
+    always in the game's connection (-t), or autodetected."""
+
+    def test_choices(self):
+        for value, option in [('udp', ['--udp']), ('tcp', ['--tcp']),
+                              ('auto', [])]:
+            args = FakePages({'datachannel': value}).buildclientoptions()
+            self.assertEqual([a for a in args if a in ('--udp', '--tcp')],
+                             option, value)
+
+    def test_page_saves_what_it_reads(self):
+        with open(os.path.join(ROOT, 'http2', 'data', 'options.html')) as f:
+            page = f.read()
+        for value in ('udp', 'tcp', 'auto'):
+            self.assertIn('"datachannel", "%s"' % value, page)
+        self.assertNotIn('ucp', page)
 
 
 if __name__ == '__main__':

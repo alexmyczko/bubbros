@@ -1,5 +1,5 @@
-import sys, os
-from time import localtime, ctime
+import sys, os, threading
+from time import localtime, ctime, strftime
 
 
 class LogFile:
@@ -108,3 +108,37 @@ class Logger:
     def flush(self):
         for f in self.targets:
             f.flush()
+
+
+class TimeStamps:
+    """Starts each line with the time, [HH:MM:SS], and writes whole lines
+    at once: what several threads print stays apart, in its order."""
+    lock = threading.Lock()     # for all of them, as they may share a file
+
+    def __init__(self, f):
+        self.f = f
+        self.partial = threading.local()    # each thread's unended line
+
+    def write(self, data):
+        lines = (getattr(self.partial, 'text', '') + data).split('\n')
+        self.partial.text = lines.pop()
+        if lines:
+            stamp = strftime('[%H:%M:%S] ')
+            with TimeStamps.lock:
+                self.f.write(''.join(stamp + line + '\n' for line in lines))
+                self.f.flush()
+        return len(data)
+
+    def flush(self):
+        self.f.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+
+def timestamps():
+    "Put the time on every line of the output and of the errors."
+    if not isinstance(sys.stdout, TimeStamps):
+        sys.stdout = TimeStamps(sys.stdout)
+    if not isinstance(sys.stderr, TimeStamps):
+        sys.stderr = TimeStamps(sys.stderr)
