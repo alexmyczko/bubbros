@@ -5,6 +5,11 @@
 
 import os
 import time
+try:
+    from . import sdlaudio
+except ImportError:
+    import sdlaudio
+sdlaudio.setup()     # before pygame initializes its sound
 import pygame
 from pygame.locals import *
 from modes import KeyPressed, KeyReleased
@@ -80,6 +85,10 @@ class Display:
     def playfield_xy(self, pos):
         f, ox, oy = self.view
         return (int((pos[0] - ox) / f), int((pos[1] - oy) / f))
+
+    def controlkey(self, key):
+        # the client's own keys (see pclient.Playfield.control())
+        return CONTROL_KEYS.get(key)
 
     def keydown_handler(self, e):
         if e.key == K_ESCAPE and self.use_fullscreen:
@@ -401,6 +410,12 @@ class Pad:
 
 def quit_handler(e):
     raise SystemExit
+
+CONTROL_KEYS = {
+    K_F7: 'volume-down',
+    K_F8: 'volume-up',
+    K_F9: 'mute',
+    }
 
 EVENT_HANDLERS = {
     QUIT: quit_handler,
