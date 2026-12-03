@@ -3,7 +3,7 @@
 import sys, os, ast
 from socket import *
 from select import select
-import struct, zlib
+import struct, zlib, hashlib
 import time
 from common.msgstruct import *
 from common.pixmap import decodepixmap, cliprect
@@ -77,6 +77,14 @@ class DataChunk(caching.Data):
         self.progresshook = None
 
     def server_md5(self, playfield, filename, position, length, checksum):
+        if (0, position) in self.pending:
+            return    # already requested (by the music prefetcher)
+        if self.content is not None and position in self.content:
+            block = self.content[position]
+            if (isinstance(block, caching.MemoryBlock) and
+                len(block.data) == length and
+                hashlib.md5(block.data).digest() == checksum):
+                return    # already received
         if not self.loadfrom(filename, position, length, checksum):
             self.pending.append((0, position))
             playfield.transport.sendall_tcp(message(CMSG_DATA_REQUEST, self.fileid,
@@ -99,6 +107,74 @@ class DataChunk(caching.Data):
                 callback = self.pending[0][1]
                 del self.pending[0]
                 callback(self)
+
+    MUSIC_BLOCK = 44100      # gamesrv.Music filerate: one second of music
+
+    def wav_size(self):
+        # size of the whole file, from the WAV header in the first block
+        if self.content is None or 0 not in self.content:
+            return None
+        block = self.content[0]
+        if isinstance(block, caching.FileBlock) and not block.complete:
+            return None
+        head = block.read()[:12]
+        if len(head) < 12 or head[:4] != b'RIFF' or head[8:12] != b'WAVE':
+            return None
+        return struct.unpack('<I', head[4:8])[0] + 8
+
+    def music_complete(self):
+        # True when the whole music file can be played
+        if self.content is None:
+            return True     # frozen into a file already
+        block = self.content.get(0)
+        if (isinstance(block, caching.FileBlock) and block.readonly and
+            block.complete):
+            return True     # the client has the game's own copy of the file
+        size = self.wav_size()
+        if size is None:
+            return False
+        return not self.missing_music_blocks(size, 1)
+
+    def missing_music_blocks(self, size, limit):
+        covered = []
+        for pos, block in self.content.items():
+            if isinstance(block, caching.MemoryBlock):
+                covered.append((pos, pos + len(block.data)))
+            elif block.complete:
+                covered.append((pos, pos + block.length))
+        covered.sort()
+        result = []
+        for pos in range(0, size, self.MUSIC_BLOCK):
+            end = min(pos + self.MUSIC_BLOCK, size)
+            ok = False
+            for a, b in covered:
+                if a <= pos and end <= b:
+                    ok = True
+                    break
+            if not ok:
+                result.append((pos, end - pos))
+                if len(result) >= limit:
+                    break
+        return result
+
+    def prefetch_music(self, playfield, in_flight=12):
+        # The server streams music at playing speed (a 10 MB tune takes
+        # minutes).  Ask for the rest of the file ourselves instead.
+        if self.music_complete():
+            return
+        size = self.wav_size()
+        if size is None:
+            return
+        pending = len([p for p in self.pending if p[0] == 0])
+        for pos, length in self.missing_music_blocks(size, 100):
+            if pending >= in_flight:
+                break
+            if (0, pos) in self.pending:
+                continue
+            self.pending.append((0, pos))
+            playfield.transport.sendall_tcp(message(CMSG_DATA_REQUEST, self.fileid,
+                                        pos, length))
+            pending += 1
 
     def when_ready(self, callback):
         if self.pending:
@@ -287,7 +363,9 @@ class Playfield:
                 if self.pending_udp_data:
                     self.update_sprites(self.pending_udp_data)
                     self.pending_udp_data = b''
+                self.update_music()
                 erasetb = self.taskbarmode and self.draw_taskbar()
+                eraseov = self.draw_overlay()
                 d = self.dpy.flip()
                 if d:
                     self.animdelay = min(self.animdelay, d)
@@ -295,6 +373,8 @@ class Playfield:
                     d = self.snd.flop()
                     if d:
                         self.animdelay = min(self.animdelay, d)
+                if eraseov:
+                    self.erase_overlay(eraseov)
                 if erasetb:
                     self.erase_taskbar(erasetb)
             if pss in iwtd:
@@ -526,6 +606,66 @@ class Playfield:
         (y0, bkgnd) = xxx_todo_changeme1
         self.dpy.putppm(0, y0, bkgnd)
 
+    # ---- on-screen help and volume messages (rows of overlay.ppm) ----
+    OVERLAY_W, OVERLAY_H = 440, 22
+    OV_HELP1, OV_HELP2, OV_VOLUME0, OV_MUTED, OV_NOSOUND = 0, 1, 2, 8, 9
+
+    def draw_overlay(self):
+        rows = []
+        if ('l' not in list(self.playing.values()) and
+            getattr(self.dpy, 'controlkey', None)):
+            rows.append(self.OV_HELP2)   # until somebody plays
+        if time.time() < self.overlay_until:
+            rows.append(self.overlay_message)
+        if not rows:
+            return None
+        if self.overlay_pixmap is None:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                'overlay.ppm')
+            try:
+                f = open(path, 'rb')
+                data = f.read()
+                f.close()
+                self.overlay_pixmap, _ = loadpixmap(self.dpy, data)
+            except (IOError, OSError):
+                self.overlay_pixmap = False
+        if not self.overlay_pixmap:
+            return None
+        w, h = self.OVERLAY_W, self.OVERLAY_H
+        x = (self.width - w) // 2
+        y = 8
+        rect = (x, y, w, h * len(rows))
+        bkgnd = self.dpy.getppm(rect)
+        for i, row in enumerate(rows):
+            self.dpy.putppm(x, y + i*h, self.overlay_pixmap, (0, row*h, w, h))
+        self.animdelay = min(self.animdelay, 0.1)
+        return x, y, bkgnd
+
+    def erase_overlay(self, info):
+        x, y, bkgnd = info
+        self.dpy.putppm(x, y, bkgnd)
+
+    def show_message(self, row):
+        self.overlay_message = row
+        self.overlay_until = time.time() + 2.0
+
+    def control(self, what):
+        # the client's own keys: volume and mute
+        snd = self.snd
+        if snd is None or not hasattr(snd, 'set_volume'):
+            self.show_message(self.OV_NOSOUND)
+            return
+        if what == 'mute':
+            snd.set_muted(not snd.muted)
+        else:
+            step = (what == 'volume-up') and 0.2 or -0.2
+            snd.set_volume(min(1.0, max(0.0, round((snd.volume + step) * 5) / 5.0)))
+            snd.set_muted(False)
+        if snd.muted:
+            self.show_message(self.OV_MUTED)
+        else:
+            self.show_message(self.OV_VOLUME0 + int(round(snd.volume * 5)))
+
     def nextkeyname(self):
         pid, df = self.keydefinition
         undef = [(num, keyname) for keyname, (num, icons) in list(self.keys.items())
@@ -635,7 +775,14 @@ class Playfield:
         if keyevents:
             now = time.time()
             pending = {}
+            controlkey = getattr(self.dpy, 'controlkey', None)
             for keysym, event in keyevents:
+                what = controlkey and controlkey(keysym)
+                if what:
+                    # the client's own keys (volume...): every press counts
+                    if event == KeyPressed:
+                        self.control(what)
+                    continue
                 pending[keysym] = event
             for keysym, event in list(pending.items()):
                 code = self.keycodes.get((keysym, event))
@@ -762,6 +909,8 @@ class Playfield:
         self.iwtd = self.dpy.selectlist() + self.initial_iwtd
         self.dpy.clear()   # backcolor is ignored
         self.painttimes = (time.time(), 0)
+        self.overlay_pixmap = None
+        self.overlay_until = 0.0
         self.transport.sendall_tcp(message(CMSG_PING))
         self.taskbarmode = 0
         self.taskbarfree = 0
@@ -834,14 +983,21 @@ class Playfield:
 
     def msg_play_music(self, loop_from, *codes):
         codes = [self.fileids[c] for c in codes]
-        self.currentmusic = loop_from, codes, list(codes)
-        self.activate_music()
+        self.currentmusic = loop_from, codes, False
+        self.update_music()
 
-    def activate_music(self, f=None):
-        loop_from, codes, checkcodes = self.currentmusic
-        if checkcodes:
-            checkcodes.pop().when_ready(self.activate_music)
-        elif self.snd:
+    def update_music(self):
+        # start the music once all of its files are complete, fetching
+        # them faster than the server streams them
+        if not self.currentmusic or self.currentmusic[2]:
+            return
+        if not (self.snd and self.snd.has_music):
+            return
+        loop_from, codes, started = self.currentmusic
+        for f in codes:
+            f.prefetch_music(self)
+        if all([f.music_complete() for f in codes]):
+            self.currentmusic = loop_from, codes, True
             self.snd.play_musics(codes, loop_from)
 
     def msg_fadeout(self, time, *rest):
