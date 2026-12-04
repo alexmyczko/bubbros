@@ -51,6 +51,10 @@ def parse_cmdline(argv):
         print('  --port UDP=#          fixed udp port (sends and receives)', file=sys.stderr)
         print('  --port TCP=#          fixed tcp port for back-connections (-m only)', file=sys.stderr)
         print(file=sys.stderr)
+        print('keys while playing (pygame driver):', file=sys.stderr)
+        print('  F7 / F8           volume down / up', file=sys.stderr)
+        print('  F9                mute / unmute', file=sys.stderr)
+        print(file=sys.stderr)
         print('graphic drivers:', file=sys.stderr)
         for info in modes.graphicmodeslist():
             info.printline(sys.stderr)
